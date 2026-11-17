@@ -1,0 +1,367 @@
+# -*- coding: utf-8 -*-
+"""
+MuJoCo 7-DOF 机械臂连续动作强化学习环境 (Arm4 SAC Gymnasium Environment)
+================================================================================
+【一、系统架构与数据流逻辑 (Architecture & Pipeline)】
+
+       [空间目标采样 (Curriculum Stage 1~3)] ─────► [马尔可夫完备状态 S_t (31/36维)]
+                                                                   │
+                                                                   ▼
+       [MuJoCo 500Hz 隐式物理积分 (10子步)] ◄───── [增量动作 q_cmd = q + Δq] ◄───── [SAC 策略重参数化采样 a_t]
+                    │
+                    ▼
+       [多尺度复合引力势阱 + 近场主动制动 + 阶梯悬停奖励] ─────► [即时奖励 r_t 与达标判定 (terminated)]
+
+================================================================================
+【二、核心超参数全局速查表 (Hyperparameter Master Index)】
+* 请在此处一站式查找、阅读与定位环境内所有物理与奖励控制超参数！*
+
+┌──────────────────────┬────────────┬────────────────┬────────────────────────┬──────────────────────────────────────────┐
+│ 参数变量名           │ 默认基准值 │ 推荐微调区间   │ 所在代码/类位置        │ 物理意义与调优影响                       │
+├──────────────────────┼────────────┼────────────────┼────────────────────────┼──────────────────────────────────────────┤
+│ max_episode_steps    │ 200 步     │ 150 ~ 300 步   │ ArmEnv.__init__        │ 单回合交互最大决策步数 (200步对应 4.0s)  │
+│ substeps             │ 10 步      │ 5 ~ 20 步      │ ArmEnv.__init__        │ 单步决策包含的物理积分步数 (50Hz决策频宽)│
+│ delta_q_max          │ 0.05 rad   │ 0.03 ~ 0.08 rad│ ArmEnv.__init__        │ 关节单步最大运动弧度限制 (0.05rad≈2.86°) │
+│ qvel_max             │ 2.0 rad/s  │ 1.5 ~ 3.0 rad/s│ ArmEnv.__init__        │ 关节角速度归一化截断基准值               │
+│ sigma_mid (中程势阱) │ 0.08 m     │ 0.06 ~ 0.10 m  │ ArmEnv.step (奖励求解) │ 8cm 中尺度高斯引力核半径 (兼顾中程向心)  │
+│ sigma_fine (微观势阱)│ 0.035 m    │ 0.03 ~ 0.045 m │ ArmEnv.step (奖励求解) │ 35mm 终端高精深水势阱 (消除40~80mm平原)  │
+│ brake_radius (制动区)│ 0.08 m     │ 0.06 ~ 0.10 m  │ ArmEnv.step (奖励求解) │ 近场制动触发距离阈值 (小于该值激活阻尼)  │
+│ brake_coef (制动阻尼)│ 0.25       │ 0.15 ~ 0.40    │ ArmEnv.step (奖励求解) │ 近场角速度平方阻尼惩罚权重 (根除甩飞)    │
+│ success_bound        │ 0.015 m    │ 0.01 ~ 0.02 m  │ ArmEnv.step (奖励求解) │ 主任务达标公差带半径 (15mm 工业高精要求) │
+│ success_streak_th    │ 8 步       │ 5 ~ 12 步      │ ArmEnv.step (终止判定) │ 连续稳定驻留达标步数 (8步对应 0.16s 稳态)│
+│ terminal_bonus       │ 30.0       │ 20.0 ~ 50.0    │ ArmEnv.step (奖励求解) │ 稳定悬停达标早停成就大奖                 │
+└──────────────────────┴────────────┴────────────────┴────────────────────────┴──────────────────────────────────────────┘
+
+================================================================================
+【三、核心类职责速览 (Class Catalog)】
+  1. `ArmEnv`: 封装 MuJoCo 7-DOF 动力学引擎并提供标准 Gymnasium 强化学习接口
+================================================================================
+"""
+
+import os
+import sys
+import math
+from typing import Optional, Tuple, Dict, Any
+import numpy as np
+import gymnasium as gym
+from gymnasium import spaces
+
+TTT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if TTT_DIR not in sys.path:
+    sys.path.insert(0, TTT_DIR)
+
+from dynamics_simulator import DynamicsSimulator
+from trajectory_controller import TrajectoryController
+import mujoco
+
+
+class ArmEnv(gym.Env):
+    """
+    基于 MuJoCo 动力学引擎的 7-DOF 机械臂连续动作交互环境 (SAC 独立适配版)
+    ----------------------------------------------------------------------------
+    【类属性与参数创建/引用清单】
+      * self.pose_mode        : [创建] bool, 是否开启 6-DOF 全位姿对齐模式
+      * self.render_mode      : [创建] str, 渲染模式 ("human" 弹出 3D 视窗, "none" 高速无头)
+      * self.max_episode_steps: [创建] int, 单回合最大允许决策步数 (默认 200)
+      * self.substeps         : [创建] int, 单步决策物理子步数 (默认 10 步, 对应 500Hz 物理 10 次迭代)
+      * self.delta_q_max      : [创建] float, 单步最大关节运动增量 (弧度)
+      * self.simulator        : [创建] DynamicsSimulator 实例, 核心多刚体物理仿真引擎
+      * self.controller       : [创建] TrajectoryController 实例, 运动学几何计算库
+      * self.model            : [引用] mujoco.MjModel, 动力学模型定义
+      * self.data             : [引用] mujoco.MjData, 仿真状态数据上下文
+      * self.nu               : [引用] int, 驱动器自由度 (7)
+      * self.ee_body_id       : [引用] int, 末端执行器 (joint7) 的刚体 ID
+      * self.target_body_id   : [引用] int, 空间目标小球 (target_point) 的刚体 ID
+      * self.q_min / q_max    : [引用] np.ndarray, 7 轴物理硬限位下限与上限 (rad)
+      * self.q_range          : [创建] np.ndarray, 7 轴运动行程范围
+      * self.qvel_max         : [创建] float, 最大关节角速度截断 (2.0 rad/s)
+      * self.action_space     : [创建] spaces.Box(7,), 归一化连续动作空间 [-1, 1]
+      * self.observation_space: [创建] spaces.Box(31/36,), 马尔可夫完备状态观测空间
+      * self.cur_step         : [创建] int, 当前回合内已推进决策步数
+      * self.last_action      : [创建] np.ndarray(7,), 上一时刻历史动作缓存
+      * self.target_pos       : [创建] np.ndarray(3,), 当前任务目标点三维世界坐标
+      * self.target_quat      : [创建] np.ndarray(4,), 当前任务期望姿态四元数
+      * self.success_streak   : [创建] int, 连续处于达标公差带内的步数累加计数器
+      * self.curriculum_stage : [创建] int, 当前课程学习难度阶段 (1: 局域微调, 2: 半球体素, 3: 全域随机)
+      * self.min_dist         : [创建] float, 本回合内末端距离目标球的历史最小欧氏间距 (m)
+      * self.viewer           : [创建] mujoco.viewer 句柄, 可视化视窗对象
+    ----------------------------------------------------------------------------
+    """
+    metadata = {"render_modes": ["human", "none"], "render_fps": 50}
+
+    def __init__(
+        self,
+        scene_path: Optional[str] = None,
+        model_name: str = "arm4",
+        pose_mode: bool = False,
+        render_mode: str = "none",
+        max_episode_steps: int = 200,
+        substeps: int = 10,
+        delta_q_max: float = 0.05,
+    ):
+        super().__init__()
+        self.pose_mode = pose_mode
+        self.render_mode = render_mode
+        self.max_episode_steps = max_episode_steps
+        self.substeps = substeps
+        self.delta_q_max = delta_q_max
+
+        # 1. 深度复用底层动力学引擎与运动学库 (完全独立于 PPO)
+        self.simulator = DynamicsSimulator(scene_path=scene_path, model_name=model_name)
+        self.controller = TrajectoryController(self.simulator.model)
+
+        self.model = self.simulator.model
+        self.data = self.simulator.data
+        self.nu = self.simulator.nu  # 7-DOF
+        self.ee_body_id = self.simulator.ee_body_id
+        self.target_body_id = self.simulator.target_body_id
+
+        # 2. 读取关节物理极限
+        self.q_min = np.copy(self.simulator.q_min_rad)
+        self.q_max = np.copy(self.simulator.q_max_rad)
+        self.q_range = self.q_max - self.q_min
+        self.q_mid = (self.q_max + self.q_min) / 2.0
+        self.qvel_max = 2.0  # 最大角速度截断 (rad/s)
+
+        # 3. 动作空间定义: 7 个关节的增量式归一化控制指令 [-1.0, +1.0]
+        self.action_space = spaces.Box(
+            low=-1.0, high=1.0, shape=(self.nu,), dtype=np.float32
+        )
+
+        # 4. 状态观测空间定义: 31 维 (纯位置) 或 36 维 (全位姿)
+        obs_dim = 36 if self.pose_mode else 31
+        self.observation_space = spaces.Box(
+            low=-np.inf, high=np.inf, shape=(obs_dim,), dtype=np.float32
+        )
+
+        # 5. 内部状态寄存器
+        self.cur_step = 0
+        self.last_action = np.zeros(self.nu, dtype=np.float32)
+        self.target_pos = np.copy(self.simulator.DEFAULT_TARGET_POS)
+        self.target_quat = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+        self.success_streak = 0
+        self.curriculum_stage = 1
+        self.min_dist = float("inf")
+
+        # 6. 3D 渲染器句柄
+        self.viewer = None
+        if self.render_mode == "human":
+            self._init_viewer()
+
+    def _init_viewer(self):
+        if self.viewer is None:
+            self.viewer = mujoco.viewer.launch_passive(self.model, self.data)
+
+    def set_curriculum_stage(self, stage: int):
+        """设置课程学习难度阶段 (1: 局部微调, 2: 前向半球, 3: 全域随机)"""
+        self.curriculum_stage = max(1, min(3, stage))
+
+    def _sample_target(self) -> Tuple[np.ndarray, np.ndarray]:
+        """根据课程学习阶段采样目标位姿点"""
+        nominal_ee = np.array([0.006, -0.029, 0.945], dtype=np.float64)
+
+        if self.curriculum_stage == 1:
+            offset = np.random.uniform(-0.12, 0.12, size=3)
+            sampled_pos = nominal_ee + offset
+            sampled_pos[2] = np.clip(sampled_pos[2], 0.30, 0.95)
+        elif self.curriculum_stage == 2:
+            radius = np.random.uniform(0.20, 0.40)
+            theta = np.random.uniform(-np.pi / 3.0, np.pi / 3.0)  # ±60° 前向 120° 扇面
+            z = np.random.uniform(0.40, 0.80)
+            sampled_pos = np.array([radius * np.cos(theta), radius * np.sin(theta), z], dtype=np.float64)
+        else:
+            radius = np.random.uniform(0.18, 0.48)
+            theta = np.random.uniform(-np.pi, np.pi)
+            z = np.random.uniform(0.25, 0.85)
+            sampled_pos = np.array([radius * np.cos(theta), radius * np.sin(theta), z], dtype=np.float64)
+
+        sampled_quat = np.array([0.0, 0.7071, 0.7071, 0.0], dtype=np.float64)
+        return sampled_pos, sampled_quat
+
+    def _get_obs(self) -> np.ndarray:
+        """打包并归一化 31 维 / 36 维马尔可夫完备状态向量"""
+        # 1. 关节位置归一化 [-1.0, 1.0]
+        qpos = self.data.qpos[:self.nu]
+        q_norm = 2.0 * (qpos - self.q_min) / (self.q_range + 1e-8) - 1.0
+
+        # 2. 关节速度限幅归一化 [-1.0, 1.0]
+        qvel = self.data.qvel[:self.nu]
+        qvel_norm = np.clip(qvel / self.qvel_max, -1.0, 1.0)
+
+        # 3. 末端实际三维世界坐标与目标小球坐标
+        ee_pos = np.copy(self.data.xpos[self.ee_body_id])
+        target_pos = np.copy(self.target_pos)
+
+        # 4. 末端相对误差与标量几何间距
+        delta_p = target_pos - ee_pos
+        dist = np.linalg.norm(delta_p)
+
+        obs_list = [
+            q_norm.astype(np.float32),
+            qvel_norm.astype(np.float32),
+            ee_pos.astype(np.float32),
+            target_pos.astype(np.float32),
+            delta_p.astype(np.float32),
+            np.array([dist], dtype=np.float32),
+            self.last_action.astype(np.float32),
+        ]
+
+        if self.pose_mode:
+            ee_quat = np.copy(self.data.xquat[self.ee_body_id])
+            dot_quat = np.abs(np.clip(np.dot(ee_quat, self.target_quat), -1.0, 1.0))
+            theta_err = 2.0 * math.acos(dot_quat)
+            obs_list.insert(6, ee_quat.astype(np.float32))
+            obs_list.insert(7, np.array([theta_err], dtype=np.float32))
+
+        return np.concatenate(obs_list)
+
+    def reset(
+        self,
+        *,
+        seed: Optional[int] = None,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[np.ndarray, Dict[str, Any]]:
+        super().reset(seed=seed)
+        self.cur_step = 0
+        self.success_streak = 0
+        self.last_action.fill(0.0)
+
+        self.target_pos, self.target_quat = self._sample_target()
+
+        if self.curriculum_stage == 3:
+            init_q = np.random.uniform(-0.15, 0.15, size=self.nu)
+        else:
+            init_q = np.zeros(self.nu, dtype=np.float64)
+
+        self.simulator.reset_headless(initial_qpos_rad=init_q, target_pos=self.target_pos)
+
+        obs = self._get_obs()
+        init_dist = float(self.simulator.ee_dist)
+        self.min_dist = init_dist
+
+        info = {
+            "distance": init_dist,
+            "dist_mm": init_dist * 1000.0,
+            "min_dist_mm": init_dist * 1000.0,
+            "stage": self.curriculum_stage,
+            "success": False,
+        }
+        return obs, info
+
+    def step(
+        self, action: np.ndarray
+    ) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
+        self.cur_step += 1
+        action = np.clip(action, -1.0, 1.0).astype(np.float64)
+
+        # 1. 增量动作执行: q_cmd = q_curr + Δq
+        curr_q = self.data.qpos[:self.nu]
+        delta_q = action * self.delta_q_max
+        target_q = np.clip(curr_q + delta_q, self.q_min, self.q_max)
+
+        # 2. 500Hz 隐式欧拉积分推进 10 个物理子步
+        self.simulator.step_headless(target_deg=np.rad2deg(target_q), n_substeps=self.substeps)
+
+        if self.render_mode == "human":
+            self.render()
+
+        # 3. 几何与运动学指标计算
+        ee_pos = self.data.xpos[self.ee_body_id]
+        delta_p = self.target_pos - ee_pos
+        dist = float(np.linalg.norm(delta_p))
+        if dist < self.min_dist:
+            self.min_dist = dist
+
+        qvel = self.data.qvel[:self.nu]
+        qpos_norm = 2.0 * (curr_q - self.q_min) / (self.q_range + 1e-8) - 1.0
+
+        # 4. 多尺度连续引力势阱奖励函数
+        # 4.1 宏观线性负牵引 + 8cm 中程高斯吸引核
+        sigma_mid = 0.08
+        r_dist = - 1.5 * dist + 3.0 * math.exp(- (dist ** 2) / (2.0 * (sigma_mid ** 2)))
+
+        # 4.2 终端 35mm 高精度势阱
+        sigma_fine = 0.035
+        r_terminal_well = 6.0 * math.exp(- (dist ** 2) / (2.0 * (sigma_fine ** 2)))
+
+        # 4.3 近场主动动力学制动惩罚 (根除高速 Overshoot 甩飞)
+        r_brake = 0.0
+        if dist < 0.08:
+            brake_weight = (1.0 - dist / 0.08)
+            r_brake = - 0.25 * brake_weight * float(np.sum((qvel / self.qvel_max) ** 2))
+
+        # 4.4 阶梯递进达标强励
+        is_success = False
+        r_success = 0.0
+        if dist < 0.040:
+            r_success += 2.0
+            if dist < 0.025:
+                r_success += 3.0
+                if dist < 0.015:
+                    r_success += 5.0
+                    if dist < 0.010:
+                        r_success += 10.0
+                    if np.linalg.norm(qvel) < 0.5:
+                        is_success = True
+                        self.success_streak += 1
+                    else:
+                        self.success_streak = max(0, self.success_streak - 1)
+                else:
+                    self.success_streak = 0
+            else:
+                self.success_streak = 0
+        else:
+            self.success_streak = 0
+
+        # 4.5 动作平滑与关节晃动抑制
+        delta_action = action - self.last_action
+        r_smooth = - 0.20 * float(np.sum(delta_action ** 2)) - 0.05 * float(np.sum((qvel / self.qvel_max) ** 2))
+
+        # 4.6 控制能耗惩罚
+        r_energy = - 0.01 * float(np.sum(action ** 2))
+
+        # 4.7 软限位势能屏障惩罚 (92% 行程)
+        limit_violations = np.maximum(0.0, np.abs(qpos_norm) - 0.92)
+        r_limit = - 0.8 * float(np.sum(limit_violations ** 2))
+
+        # 4.8 姿态对齐奖励 (若开启 6-DOF 模式)
+        r_ori = 0.0
+        theta_err = 0.0
+        if self.pose_mode:
+            ee_quat = self.data.xquat[self.ee_body_id]
+            dot_quat = np.abs(np.clip(np.dot(ee_quat, self.target_quat), -1.0, 1.0))
+            theta_err = 2.0 * math.acos(dot_quat)
+            r_ori = - 1.5 * theta_err + 2.0 * math.exp(- (theta_err ** 2) / (2.0 * (0.2 ** 2)))
+
+        # 5. 回合终止判定: 稳定驻留 8 步即锁定胜果并给予 +30.0 终极奖励
+        terminated = bool(self.success_streak >= 8)
+        r_terminal_bonus = 30.0 if terminated else 0.0
+
+        total_reward = float(r_dist + r_terminal_well + r_brake + r_success + r_smooth + r_energy + r_limit + r_ori + r_terminal_bonus)
+        truncated = bool(self.cur_step >= self.max_episode_steps)
+
+        self.last_action[:] = action
+        obs = self._get_obs()
+        info = {
+            "distance": dist,
+            "dist_mm": dist * 1000.0,
+            "min_dist_mm": self.min_dist * 1000.0,
+            "stage": self.curriculum_stage,
+            "success": is_success or terminated,
+            "streak": self.success_streak,
+            "theta_err": theta_err,
+        }
+        return obs, total_reward, terminated, truncated, info
+
+    def render(self):
+        if self.render_mode != "human":
+            return
+        if self.viewer is None:
+            self._init_viewer()
+        if self.viewer is not None and self.viewer.is_running():
+            self.viewer.sync()
+
+    def close(self):
+        if self.viewer is not None:
+            self.viewer.close()
+            self.viewer = None

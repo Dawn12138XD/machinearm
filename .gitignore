@@ -1,0 +1,24 @@
+# Source-only repository: ignore everything unless explicitly allowed.
+/*
+!/.gitignore
+!/README.md
+!/*.bat
+!/ttt/
+!/converter/
+/ttt/*
+!/ttt/*.py
+!/ttt/*.bat
+!/ttt/*.md
+!/ttt/PPO/
+!/ttt/SAC/
+/ttt/PPO/*
+!/ttt/PPO/*.py
+!/ttt/PPO/*.bat
+!/ttt/PPO/*.md
+/ttt/SAC/*
+!/ttt/SAC/*.py
+!/ttt/SAC/*.bat
+!/ttt/SAC/*.md
+/converter/*
+!/converter/*.py
+!/converter/*.md
