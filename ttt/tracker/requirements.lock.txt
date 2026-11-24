@@ -1,0 +1,8 @@
+mujoco==3.4.0
+numpy==2.3.5
+opencv-python==5.1.0.95
+PyYAML==6.0.3
+ultralytics==8.4.215
+lap==0.5.14
+torch==2.5.1
+torchvision==0.20.1

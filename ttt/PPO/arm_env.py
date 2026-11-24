@@ -58,6 +58,76 @@ from trajectory_controller import TrajectoryController
 import mujoco
 
 
+DEFAULT_DELTA_COEF = 0.20
+QVEL_SCALE = 2.0
+
+
+def action_reward_terms(action, last_action, qvel, qvel_scale, *, delta_coef=DEFAULT_DELTA_COEF):
+    """Return the action difference, joint speed and action magnitude penalties."""
+    delta_action = action - last_action
+    r_delta = -delta_coef * float(np.sum(delta_action ** 2))
+    r_speed = -0.05 * float(np.sum((qvel / qvel_scale) ** 2))
+    r_action = -0.01 * float(np.sum(action ** 2))
+    return r_delta, r_speed, r_action
+
+
+def compute_reward_terms(
+    *, dist, qvel, qpos_norm, theta_err, pose_mode, terminated,
+    action, last_action, qvel_scale, delta_coef,
+):
+    """Compute PPO reward from a single transition without updating state."""
+    # 4.1 宏观与中程几何距离引导 (线性负牵引 + 8cm 中尺度高斯核)
+    sigma_mid = 0.08  # 8cm 中尺度引力势阱
+    r_dist = - 1.5 * dist + 3.0 * math.exp(- (dist ** 2) / (2.0 * (sigma_mid ** 2)))
+
+    # 4.2 终端高精深水区吸引核 (拓宽至 3.5cm，彻底填补 40~80mm 奖励平原，形成平滑向心坡度)
+    sigma_fine = 0.035  # 3.5cm 微观高精度势阱
+    r_terminal_well = 6.0 * math.exp(- (dist ** 2) / (2.0 * (sigma_fine ** 2)))
+
+    # 4.3 近场主动动力学制动惩罚 (离目标越近越严厉惩罚高速运动，强迫机械臂制动减速，根除 Flyby/Overshoot 甩飞)
+    r_brake = 0.0
+    if dist < 0.08:
+        brake_weight = (1.0 - dist / 0.08)
+        r_brake = - 0.25 * brake_weight * float(np.sum((qvel / qvel_scale) ** 2))
+
+    r_success = (
+        2.0 * (dist < 0.040) + 3.0 * (dist < 0.025)
+        + 5.0 * (dist < 0.015) + 10.0 * (dist < 0.010)
+    )
+
+    r_delta, r_speed, r_energy = action_reward_terms(
+        action, last_action, qvel, qvel_scale, delta_coef=delta_coef,
+    )
+    r_smooth = r_delta + r_speed
+
+    # 4.7 软限位势能屏障惩罚 (放宽至 92% 行程，适度弱化边缘阻抗斥力)
+    limit_violations = np.maximum(0.0, np.abs(qpos_norm) - 0.92)
+    r_limit = - 0.8 * float(np.sum(limit_violations ** 2))
+
+    r_ori = 0.0
+    if pose_mode:
+        r_ori = -1.5 * theta_err + 2.0 * math.exp(-(theta_err ** 2) / (2.0 * (0.2 ** 2)))
+
+    r_terminal_bonus = 30.0 if terminated else 0.0
+    total_reward = float(
+        r_dist + r_terminal_well + r_brake + r_success + r_smooth
+        + r_energy + r_limit + r_ori + r_terminal_bonus
+    )
+    terms = {
+        "distance": r_dist,
+        "terminal_well": r_terminal_well,
+        "near_goal_brake": r_brake,
+        "success_bands": r_success,
+        "action_delta": r_delta,
+        "joint_speed": r_speed,
+        "action_magnitude": r_energy,
+        "joint_limits": r_limit,
+        "orientation": r_ori,
+        "terminal_bonus": r_terminal_bonus,
+    }
+    return total_reward, terms
+
+
 class ArmEnv(gym.Env):
     """
     基于 MuJoCo 动力学引擎的 7-DOF 机械臂点位/位姿到达强化学习环境
@@ -77,6 +147,7 @@ class ArmEnv(gym.Env):
       * self.target_body_id   : [引用] int, 空间目标小球 (target_point) 的刚体 ID
       * self.q_min / q_max    : [引用] np.ndarray, 7 轴物理硬限位下限与上限 (rad)
       * self.q_range          : [创建] np.ndarray, 7 轴运动行程范围
+      * self.delta_coef       : [创建] float, 动作差分惩罚权重
       * self.qvel_max         : [创建] float, 最大关节角速度截断 (2.0 rad/s)
       * self.action_space     : [创建] spaces.Box(7,), 归一化动作空间 [-1, 1]
       * self.observation_space: [创建] spaces.Box(31/36,), 马尔可夫完备状态观测空间
@@ -101,6 +172,7 @@ class ArmEnv(gym.Env):
         max_episode_steps: int = 200,
         substeps: int = 10,
         delta_q_max: float = 0.05,
+        delta_coef: float = DEFAULT_DELTA_COEF,
     ):
         super().__init__()
         self.pose_mode = pose_mode
@@ -108,6 +180,11 @@ class ArmEnv(gym.Env):
         self.max_episode_steps = max_episode_steps
         self.substeps = substeps
         self.delta_q_max = delta_q_max
+        if not math.isfinite(delta_coef) or delta_coef < 0.0:
+            raise ValueError("delta_coef must be finite and nonnegative")
+        if not math.isfinite(QVEL_SCALE) or QVEL_SCALE <= 0.0:
+            raise ValueError("QVEL_SCALE must be finite and positive")
+        self.delta_coef = delta_coef
 
         # 1. 深度实例化并复用底层动力学引擎与运动学库
         self.simulator = DynamicsSimulator(scene_path=scene_path, model_name=model_name)
@@ -124,7 +201,7 @@ class ArmEnv(gym.Env):
         self.q_max = np.copy(self.simulator.q_max_rad)
         self.q_range = self.q_max - self.q_min
         self.q_mid = (self.q_max + self.q_min) / 2.0
-        self.qvel_max = 2.0  # 最大角速度截断 (rad/s)
+        self.qvel_max = QVEL_SCALE  # Joint velocity normalization scale (rad/s)
 
         # 3. 动作空间定义: 7 个关节的增量式归一化控制指令 [-1.0, +1.0]
         self.action_space = spaces.Box(
@@ -288,70 +365,29 @@ class ArmEnv(gym.Env):
         qvel = self.data.qvel[:self.nu]
         qpos_norm = 2.0 * (curr_q - self.q_min) / (self.q_range + 1e-8) - 1.0
 
-        # 4. 复合物理引导奖励函数求解 (多尺度引力势阱 + 近场主动制动 + 阶梯达标强励)
-        # 4.1 宏观与中程几何距离引导 (线性负牵引 + 8cm 中尺度高斯核)
-        sigma_mid = 0.08  # 8cm 中尺度引力势阱
-        r_dist = - 1.5 * dist + 3.0 * math.exp(- (dist ** 2) / (2.0 * (sigma_mid ** 2)))
-
-        # 4.2 终端高精深水区吸引核 (拓宽至 3.5cm，彻底填补 40~80mm 奖励平原，形成平滑向心坡度)
-        sigma_fine = 0.035  # 3.5cm 微观高精度势阱
-        r_terminal_well = 6.0 * math.exp(- (dist ** 2) / (2.0 * (sigma_fine ** 2)))
-
-        # 4.3 近场主动动力学制动惩罚 (离目标越近越严厉惩罚高速运动，强迫机械臂制动减速，根除 Flyby/Overshoot 甩飞)
-        r_brake = 0.0
-        if dist < 0.08:
-            brake_weight = (1.0 - dist / 0.08)
-            r_brake = - 0.25 * brake_weight * float(np.sum((qvel / self.qvel_max) ** 2))
-
-        # 4.4 终端多级阶梯跃增与达标悬停奖励
         is_success = False
-        r_success = 0.0
-        if dist < 0.040:  # 突破 40mm 舒适区
-            r_success += 2.0
-            if dist < 0.025:  # 进逼 25mm 次公差带
-                r_success += 3.0
-                if dist < 0.015:  # 进入 15mm 工业高精达标带
-                    r_success += 5.0
-                    if dist < 0.010:  # 进逼 10mm 超高精带
-                        r_success += 10.0
-                    if np.linalg.norm(qvel) < 0.5:  # 速度受控平稳驻留
-                        is_success = True
-                        self.success_streak += 1
-                    else:
-                        self.success_streak = max(0, self.success_streak - 1)
-                else:
-                    self.success_streak = 0
-            else:
-                self.success_streak = 0
+        if dist < 0.015:
+            is_success = bool(np.linalg.norm(qvel) < 0.5)
+            self.success_streak = (
+                self.success_streak + 1 if is_success else max(0, self.success_streak - 1)
+            )
         else:
             self.success_streak = 0
 
-        # 4.5 机构动力学平滑惩罚 (抑制动作突变与关节晃动)
-        delta_action = action - self.last_action
-        r_smooth = - 0.20 * float(np.sum(delta_action ** 2)) - 0.05 * float(np.sum((qvel / self.qvel_max) ** 2))
-
-        # 4.6 控制能量消耗惩罚
-        r_energy = - 0.01 * float(np.sum(action ** 2))
-
-        # 4.7 软限位势能屏障惩罚 (放宽至 92% 行程，适度弱化边缘阻抗斥力)
-        limit_violations = np.maximum(0.0, np.abs(qpos_norm) - 0.92)
-        r_limit = - 0.8 * float(np.sum(limit_violations ** 2))
-
-        # 4.8 姿态对齐奖励 (若开启 6-DOF 模式)
-        r_ori = 0.0
         theta_err = 0.0
         if self.pose_mode:
             ee_quat = self.data.xquat[self.ee_body_id]
             dot_quat = np.abs(np.clip(np.dot(ee_quat, self.target_quat), -1.0, 1.0))
             theta_err = 2.0 * math.acos(dot_quat)
-            r_ori = - 1.5 * theta_err + 2.0 * math.exp(- (theta_err ** 2) / (2.0 * (0.2 ** 2)))
 
-        # 5. 回合终止判定 (优化稳定悬停门槛为 8 步，达成即获大额成就奖励 +30.0，锁定胜果并早停)
         terminated = bool(self.success_streak >= 8)
-        r_terminal_bonus = 30.0 if terminated else 0.0
-
-        total_reward = float(r_dist + r_terminal_well + r_brake + r_success + r_smooth + r_energy + r_limit + r_ori + r_terminal_bonus)
         truncated = bool(self.cur_step >= self.max_episode_steps)
+        total_reward, reward_terms = compute_reward_terms(
+            dist=dist, qvel=qvel, qpos_norm=qpos_norm, theta_err=theta_err,
+            pose_mode=self.pose_mode, terminated=terminated, action=action,
+            last_action=self.last_action, qvel_scale=self.qvel_max,
+            delta_coef=self.delta_coef,
+        )
 
         self.last_action[:] = action
         obs = self._get_obs()
@@ -363,6 +399,7 @@ class ArmEnv(gym.Env):
             "theta_err_deg": math.degrees(theta_err),
             "step": self.cur_step,
         }
+        info["reward_terms"] = reward_terms
         return obs, total_reward, terminated, truncated, info
 
     def render(self):

@@ -1,0 +1,29 @@
+<mujoco model="stereo_tracker">
+  <option timestep="0.002" integrator="implicitfast"/>
+  <visual>
+    <global offwidth="1280" offheight="720"/>
+    <headlight ambient=".18 .18 .18" diffuse=".48 .48 .48" specular=".25 .25 .25"/>
+  </visual>
+  <worldbody>
+    <light name="key" pos="1 -2 4" dir="0 0 -1"/>
+    <light name="fill" pos=".7 2.8 2.7" dir="0 -1 -.5" castshadow="false"
+           ambient=".07 .07 .07" diffuse=".28 .28 .28" specular=".05 .05 .05"/>
+    <light name="left_arm_fill" pos=".6 1.6 2.2" dir="-.6 -1.6 -.9"
+           directional="true" castshadow="false" ambient=".02 .02 .02" diffuse=".22 .22 .22"/>
+    <light name="right_arm_fill" pos=".6 -1.6 2.2" dir="-.6 1.6 -.9"
+           directional="true" castshadow="false" ambient=".02 .02 .02" diffuse=".22 .22 .22"/>
+    <geom type="plane" size="8 8 .1" rgba=".34 .37 .40 1"/>
+    <body name="torso" pos="-.16 -.06 1">
+      <geom type="box" size=".09 .18 .32" rgba=".17 .21 .27 1"/>
+      <body name="head" pos=".10 0 .47">
+        <geom type="box" size=".045 .12 .065" rgba=".21 .27 .34 1"/>
+        <camera name="left" pos=".06 .06 .03" xyaxes="0 -1 0 0 0 1" fovy="55"/>
+        <camera name="right" pos=".06 -.06 .03" xyaxes="0 -1 0 0 0 1" fovy="55"/>
+      </body>
+    </body>
+    <body name="target" mocap="true" pos="1.5 -.15 1.33">
+      <geom type="sphere" size=".13" rgba="1 .25 .05 1"/>
+      <site name="target_center" size=".001" rgba="0 0 0 0"/>
+    </body>
+  </worldbody>
+</mujoco>

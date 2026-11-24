@@ -2,6 +2,8 @@
 /*
 !/.gitignore
 !/README.md
+!/git_sync.py
+!/git_sync_gui.py
 !/*.bat
 !/ttt/
 !/converter/
@@ -11,6 +13,13 @@
 !/ttt/*.md
 !/ttt/PPO/
 !/ttt/SAC/
+!/ttt/tracker/
+/ttt/tracker/*
+!/ttt/tracker/*.py
+!/ttt/tracker/*.md
+!/ttt/tracker/*.xml
+!/ttt/tracker/*.yaml
+!/ttt/tracker/requirements.lock.txt
 /ttt/PPO/*
 !/ttt/PPO/*.py
 !/ttt/PPO/*.bat
@@ -22,3 +31,8 @@
 /converter/*
 !/converter/*.py
 !/converter/*.md
+
+!/ttt/dm_motor_serial/
+/ttt/dm_motor_serial/*
+!/ttt/dm_motor_serial/*.py
+!/ttt/dm_motor_serial/requirements.txt

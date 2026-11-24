@@ -1,4 +1,4 @@
-﻿# MuJoCo 7-DOF 机械臂控制与交互仿真系统
+# MuJoCo 7-DOF 机械臂控制与交互仿真系统
 
 本项目为基于 **MuJoCo 3.4.0** 物理仿真引擎与 **Python (Anaconda t88)** 环境开发的 7 自由度工业/协作机械臂高级动力学仿真与智能控制系统。系统采用模块化高内聚解耦架构，集成了高精度多刚体动力学建模、隐式快速欧拉积分器、粒子群全局逆运动学 (PSO-IK) 寻优、关节限位与速度全约束、五次多项式 $C^2$ 连续平滑轨迹规划、阶梯 PD 闭环伺服自动执行引擎、主动柔顺与阻抗控制体系、空间目标小球 3D 全自由度控制，以及 2D 独立悬浮交互控制面板。
 
@@ -88,6 +88,75 @@ $$\Delta d = \| x_{\text{EE}} - x_{\text{target}} \|_2 = \sqrt{(x_7 - x_{\text{t
 ---
 
 ## 4. 机器人动力学、运动学与控制算法（核心专章）
+
+### 4.0 双目定位与双臂安装
+
+Windows 下双击工程根目录的 [start_tracker.bat](start_tracker.bat#L1)，即可用 `t88` 环境打开 MuJoCo 原生三维窗口、双目画面和关节面板。启动脚本默认使用 640×480，并开启逐帧评估记录。终端持续输出 `WAIT_SELECTION` 时，视觉管线已运行，等待用户框选。跟踪器子目录也提供启动入口，两处入口均从工程根目录运行并转发额外启动参数。若终端显示 `Startup or runtime failure`，可查看同一窗口上方的原始错误与退出码。[ttt/tracker/start_tracker.bat#L2](ttt/tracker/start_tracker.bat#L2)[ttt/tracker/main.py#L112](ttt/tracker/main.py#L112) · [start_tracker.bat#L20](start_tracker.bat#L20)
+
+[tracker 规格](ttt/tracker/project_spec.md#L1)定义左光学系右、下、前为正方向。固定头部的双相机平行布置，基线由编译后的相机位置差获得。依据实际渲染尺寸 $W,H$ 和垂直视场角 $\theta_y$，设 $f_x=f_y=H/[2\tan(\theta_y/2)]$，$(c_x,c_y)=((W-1)/2,(H-1)/2)$。左右 RGB 在同一次物理状态上渲染。已知点投影测试使用球体 RGB 轮廓的包围盒中心作像素级比较，球体的透视轮廓允许与几何中心投影存在小幅偏差。[ttt/tracker/scene.xml#L2](ttt/tracker/scene.xml#L2) · [ttt/tracker/simulation.py#L27](ttt/tracker/simulation.py#L27) · [ttt/tracker/main.py#L15](ttt/tracker/main.py#L15)
+
+各相机独立调用 YOLO 与 ByteTrack。选框匹配按 $\mathrm{IoU}=|A\cap B|/|A\cup B|$ 排序，同分时比较中心距离，左右类别必须相同。绑定后按各自的轨迹 ID 与类别匹配。对像素中心 $\bigl(u_L,v_L\bigr),\bigl(u_R,v_R\bigr)$，先检查有限值、正视差门限、垂直残差和深度范围，再计算
+
+$$
+d=u_L-u_R,\quad Z=\frac{f_x B}{d},\quad
+X=\frac{(u_L-c_x)Z}{f_x},\quad Y=\frac{(v_L-c_y)Z}{f_y},\quad
+p_W=R_{W,CL}p_{CL}+t_{W,CL}.
+$$
+
+轴向深度为 $Z$，量测距离为 $\|p_{CL}\|_2$。小像素随机误差下 $\sigma_Z\approx f_xB\sigma_d/d^2$。遮挡和视角可能使左右框中心对应不同物理点，进而产生系统偏差。单侧丢失或几何拒绝时，坐标字段为 null。[ttt/tracker/service.py#L20](ttt/tracker/service.py#L20) · [ttt/tracker/triangulation.py#L5](ttt/tracker/triangulation.py#L5) · [ttt/tracker/default.yaml#L1](ttt/tracker/default.yaml#L1)
+
+两个固定安装系相对左光心的位置分别为 $(-0.22,0.25,-0.05)$ 和 $(0.22,0.25,-0.05)\,\mathrm{m}$。绕左光学系向下的 $+Y$ 轴分别旋转 $-90^\circ$ 和 $+90^\circ$，使基座法向 $+Z_A$ 分别映射到左光学系的 $-X_{CL}$ 和 $+X_{CL}$。
+
+$$
+R_y(\theta)=
+\begin{bmatrix}
+\cos\theta&0&\sin\theta\\
+0&1&0\\
+-\sin\theta&0&\cos\theta
+\end{bmatrix},
+\qquad R_y(\theta)\boldsymbol e_z=(\sin\theta,0,\cos\theta)^T.
+$$
+
+世界安装位姿由 $T_{W,A}=T_{W,CL}T_{CL,A}$ 得到，其中 $R_{W,CL}=R_{W,M}\operatorname{diag}(1,-1,-1)$。MuJoCo 直接挂载两套带独立命名前缀的 arm4，复用网格、惯量、关节限位、被动阻尼及位置伺服。安装姿态会改变世界重力在各臂局部坐标中的分量 $\boldsymbol g_A=R_{W,A}^{T}\boldsymbol g_W$。[ttt/tracker/simulation.py#L14](ttt/tracker/simulation.py#L14) · [ttt/tracker/simulation.py#L43](ttt/tracker/simulation.py#L43) · [models/arm4/arm4.xml#L15](models/arm4/arm4.xml#L15)
+
+设双臂共 $14$ 个旋转关节为 $q$。仿真求解
+
+$$
+M(q)\ddot q+C(q,\dot q)\dot q+g(q)=\tau_a+\tau_{\mathrm{passive}}+J_c^T\lambda,\qquad
+\tau_{a,i}=s_i\operatorname{clip}\big(k_{p,i}(q_{d,i}-q_i)-k_{v,i}\dot q_i\big).
+$$
+
+$s_i$ 为所属臂的使能状态。使能时以当前 $q_i$ 初始化 $q_{d,i}$，抑制目标跳变。禁用时驱动器力为零，重力、被动阻尼和接触继续作用。积分采用 $h=2\,\mathrm{ms}$ 的 MuJoCo `implicitfast`，在速度更新中隐式处理受支持力项的一阶速度导数。接触由原模型的软约束参数决定，默认 `solref=(0.01,1)` 和 `solimp=(0.9,0.95,0.001)`。两臂继承网格碰撞位掩码 `contype=1, conaffinity=0`。[ttt/tracker/simulation.py#L70](ttt/tracker/simulation.py#L70) · [models/arm4/arm4.xml#L54](models/arm4/arm4.xml#L54)
+
+目标球是 MuJoCo 的 `mocap` 刚体。原生窗口通过 `viewer.sync()` 将鼠标扰动写入目标位姿，仿真推进后从同一状态采集左右 RGB，并在独立评估分支读取球心 site。释放鼠标后保持最后的位姿。[ttt/tracker/scene.xml#L20](ttt/tracker/scene.xml#L20) · [ttt/tracker/main.py#L59](ttt/tracker/main.py#L59)
+
+场景包含带阴影的主光、无投影补光和相机头灯。新增左右对称的无投影方向光，从外侧上方照向双臂。每盏侧光的环境光为 0.02，漫反射为 0.22。环境分量提亮阴影，漫反射随 $\max(0,\boldsymbol{n}\cdot\boldsymbol{l})$ 增加，其中 $\boldsymbol{n}$ 为表面法向，$\boldsymbol{l}$ 指向光源。头灯的环境光、漫反射和镜面分量分别为 0.18、0.48、0.25。原有补光的环境光及漫反射为 0.07 和 0.28。光照同时作用于原生窗口与双目 RGB，可能改变检测置信度。[ttt/tracker/scene.xml#L3](ttt/tracker/scene.xml#L3) · [ttt/tracker/scene.xml#L11](ttt/tracker/scene.xml#L11)
+
+球心真值由 $p_{CL,\mathrm{truth}}=R_{W,CL}^{T}(p_{W,\mathrm{truth}}-t_{W,CL})$ 转到左光学系。评估分别在左光学系和世界系计算 $e_i=p_{i,\mathrm{est}}-p_{i,\mathrm{truth}}$，轴向 MAE 为 $N^{-1}\sum_i|e_{i,j}|$，RMSE 为 $\sqrt{N^{-1}\sum_i e_{i,j}^2}$。三维统计对 $\|e_i\|_2$ 使用同一计算方法。无有效样本时统计值为 null。终端每 0.2 秒报告最新处理帧的真值、相机推理值和有符号误差，坐标以米计，误差以毫米计。状态变化时立即打印，未选中、跟踪丢失或质量门限拒绝时显示状态与缺失标记。[ttt/tracker/evaluation.py#L8](ttt/tracker/evaluation.py#L8) · [ttt/tracker/main.py#L15](ttt/tracker/main.py#L15)
+
+操作时在左右 RGB 窗口按 **S** 冻结同一帧并依次框选，按 **P** 暂停或继续，按 **C** 清空，按 **Q** 退出。选框完成后，在 MuJoCo 三维窗口双击小球，再按住 **Ctrl** 拖动鼠标右键，同时按 **Shift** 可在水平面移动。关节面板按侧提供使能与七个角度滑块。运行依赖见 [ttt/tracker/requirements.lock.txt#L1](ttt/tracker/requirements.lock.txt#L1)，默认检测权重为本地 `ttt/tracker/models/yolo11n.pt`，来自 [Ultralytics 官方发布](https://github.com/ultralytics/assets/releases/tag/v8.3.0)。每次会话独立记录标定与估计数据，评估模式追加真值及误差统计。[ttt/tracker/ui.py#L11](ttt/tracker/ui.py#L11) · [ttt/tracker/main.py#L33](ttt/tracker/main.py#L33)
+
+CPU 演示配置将跟踪器输入置信度设为 0.12，允许 ByteTrack 用低分框维持轨迹。定位发布要求左右轨迹的检测置信度均不低于 0.30，低分已绑定帧报告 `LOW_CONFIDENCE`。数据年龄上限为 350 ms，选框 IoU 下限为 0.30。提高发布置信度或选框 IoU 会减少误关联机会，也会增加无定位结果或选框失败。缩短年龄上限会拒绝更多延迟帧。提高视差下限 2 px 会缩短最远有效距离，收紧垂直残差上限 3 px 会提高对错配和遮挡的拒绝率。[ttt/tracker/default.yaml#L6](ttt/tracker/default.yaml#L6) · [ttt/tracker/service.py#L114](ttt/tracker/service.py#L114) · [ByteTrack 原论文](https://arxiv.org/abs/2110.06864)
+
+#### 球体中心修正与双目轨迹重获
+
+对半径 $r$ 的球体，归一化横坐标 $x$ 对应的竖直视平面与球体相切时，满足 $(X-Zx)^2=r^2(1+x^2)$。两条切线横坐标的中点为 $x_{\mathrm{box}}=XZ/(Z^2-r^2)$，球心投影的横坐标为 $X/Z$。右眼将 $X$ 换成 $X-B$，所以理想球体轮廓框产生
+
+$$
+d_{\mathrm{box}}=\frac{f_x B Z}{Z^2-r^2},\quad
+Z_{\mathrm{box}}=Z-\frac{r^2}{Z},\quad
+\frac{\partial Z}{\partial d}=-\frac{Z^2}{f_xB}.
+$$
+
+球体完整可见且检测框贴合轮廓时，左右框中心的垂直坐标一致，仍会产生上述深度偏差。默认球体类别为 49，半径为 $r=0.13\,\mathrm{m}$。在线定位对该类使用 $Z=(Z_{\mathrm{box}}+\sqrt{Z_{\mathrm{box}}^2+4r^2})/2$，输出的 `point_definition` 为 `sphere_center_from_bbox`。横向坐标继续使用 $X=(u_L-c_x)Z_{\mathrm{box}}/f_x$ 和 $Y=(v_L-c_y)Z_{\mathrm{box}}/f_y$，其中 $Z_{\mathrm{box}}$ 恰好抵消像面中心的放大因子。非匹配类别或省略 `sphere` 时采用通用框中心三角测量。球半径作为测量配置提供，仿真球心真值仍只进入评估支路。会话帧 1390–1472 的 83 个有效样本中，$Z$ 实测偏差均值为 −10.30 mm，理想球体预计 −11.25 mm。离线应用修正后，$Z$ RMSE 从 12.91 mm 降至 7.76 mm。640×480 下 $f_x=461.04$ px、$B=0.12$ m，在 $Z=1.5$ m 附近每 1 px 视差误差约对应 40.7 mm 深度变化。[ttt/tracker/default.yaml#L18](ttt/tracker/default.yaml#L18) · [ttt/tracker/triangulation.py#L5](ttt/tracker/triangulation.py#L5)
+
+黄框标记当前相机的候选轨迹，标签依次为该侧轨迹 ID 和检测置信度，绿框对应已经绑定的同侧轨迹。丢失原 ID 时，重获保留仍可见的原绑定，从缺失侧搜索同类别框，要求左右候选通过发布置信度、正视差、垂直残差和深度范围检查。设上一有效左光学系位置为 $p_{\mathrm{last}}$，采集时间差为 $\Delta t$，候选三维位置 $p$ 须满足
+
+$$
+\|p-p_{\mathrm{last}}\|_2\leq\min(g_{\max},g_0+v_{\max}\Delta t).
+$$
+
+默认 $g_0=0.08\,\mathrm m$、$v_{\max}=1.0\,\mathrm{m/s}$、$g_{\max}=0.45\,\mathrm m$。唯一候选须连续 2 个新鲜帧保持同一左右 ID 组合，再更新两侧轨迹 ID，保留逻辑目标 ID。确认期间显示 `REACQUIRE_PENDING`，成功帧的终端显示 `REACQUIRED`。出现多组满足条件的候选时，系统报告 `PAIR_AMBIGUOUS`，等待原绑定恢复或用户按 **S** 重新框选。增大门限可覆盖更快的移动和更远的回归位置，也会增加同类目标误关联机会。提高确认帧数会拉长恢复时间。[ttt/tracker/ui.py#L51](ttt/tracker/ui.py#L51) · [ttt/tracker/service.py#L141](ttt/tracker/service.py#L141) · [ttt/tracker/default.yaml#L13](ttt/tracker/default.yaml#L13) · [ttt/tracker/evaluation.py#L26](ttt/tracker/evaluation.py#L26)
 
 本专章集中阐明工程底层的物理仿真引擎求解机制、机械臂 7-DOF 运动学链拓扑、拉格朗日多刚体动力学方程、阶梯刚度 PD 闭环控制律、粒子群全局逆解寻优（PSO-IK）与限位约束、五次多项式平滑轨迹规划，以及**主动柔顺与阻抗控制核心数理体系**。
 
@@ -258,7 +327,38 @@ $$M_d \Delta\ddot{x} + D_d \Delta\dot{x} + K_d \Delta x = F_{\text{ext}}$$
 通过积分器求解出位置修正量 $\Delta x$，生成修正后的位置指令 $x_{\text{cmd}} = x_d + \Delta x$，送入底层高增益位置伺服驱动器。
 - **选型准则**：工业机械臂通常配备高减速比谐波/RV 减速机，关节摩擦力与倒驱阻力大，传统电机力矩伺服频宽受限，通常优先采用**外环导纳控制**；而协作机械臂（Direct Drive / Quasi-Direct Drive）具备高透明度力控带宽，优先采用**内环阻抗控制**。
 
-#### 5. 零力示教与全重力补偿控制 (Zero-G Compliance)
+##
+### SolidWorks final 装配体与夹爪开合轴
+
+八轴场景入口为 [models/arm4/scene_final_gripper.xml#L1](models/arm4/scene_final_gripper.xml#L1)，可经 `DynamicsSimulator(scene_path=...)` 加载。七轴训练和既有七维控制器使用 [models/arm4/scene_final.xml#L1](models/arm4/scene_final.xml#L1)，夹爪随 J7 刚性运动。两者保留 `joint7` 为原控制接口的末端参考，`gripper_reference` 为夹爪安装参考。Viewer 的站点组 3 显示红、绿、蓝 XYZ，组 4 显示橙色转轴。[ttt/dynamics_simulator.py#L34](ttt/dynamics_simulator.py#L34) [models/arm4/arm4_final_gripper.xml#L113](models/arm4/arm4_final_gripper.xml#L113)
+
+SolidWorks COM 读取顶层与嵌套子装配。从 141 个可三角化实例选取 25 个结构件、电机主要部件和两片夹爪，省略紧固件和内部细节。CAD 三角顶点采用 mm，组件平移与配合点采用 m。设 $p_0$ 为 CAD 底座安装中心，$R_{WS}$ 将 CAD 的 $-Y$ 旋转至仿真的 $+Z$，则网格与关节先转换至仿真世界，再写入刚体局部坐标：
+
+$$
+x_W=R_{WS}(R_{SC}(10^{-3}x_C)+t_{SC}-p_0)+[0,0,0.35]^\top,
+\qquad x_i=R_i^\top(x_W-p_i).
+$$
+
+父子变换为 $R_{i-1}^\top R_i$ 和 $R_{i-1}^\top(p_i-p_{i-1})$。CAD 当前构型为仿真零位。J1–J7 的局部 $+Z$ 沿选定配合轴，局部 $X/Y$ 由正交基补齐。J2 的轴上原点投影至 Coincident30 贴合面。J4 取 Coincident42 的中心点和法向。J8 取夹爪子装配的 Concentric1 轴与 Coincident1 贴合面的交点，沿子装配 $+Z$ 定义正转。实机编码器零点、正方向和机械行程待标定。
+
+| 轴 | 依据 | MJCF |
+| --- | --- | --- |
+| J1 | Concentric78 | [models/arm4/arm4_final_gripper.xml#L46](models/arm4/arm4_final_gripper.xml#L46) |
+| J2 | Concentric91 与 Coincident30 | [models/arm4/arm4_final_gripper.xml#L56](models/arm4/arm4_final_gripper.xml#L56) |
+| J3 | Concentric100 | [models/arm4/arm4_final_gripper.xml#L67](models/arm4/arm4_final_gripper.xml#L67) |
+| J4 | Coincident42 | [models/arm4/arm4_final_gripper.xml#L77](models/arm4/arm4_final_gripper.xml#L77) |
+| J5 | Concentric84 | [models/arm4/arm4_final_gripper.xml#L87](models/arm4/arm4_final_gripper.xml#L87) |
+| J6 | Concentric87 | [models/arm4/arm4_final_gripper.xml#L98](models/arm4/arm4_final_gripper.xml#L98) |
+| J7 | Concentric97 | [models/arm4/arm4_final_gripper.xml#L108](models/arm4/arm4_final_gripper.xml#L108) |
+| J8 | 夹爪 Concentric1 与 Coincident1 | [models/arm4/arm4_final_gripper.xml#L115](models/arm4/arm4_final_gripper.xml#L115) |
+
+每节以旧版质量为基准，按零件凸包体积 $V_k$ 分配质量 $m_k=m_iV_k/\sum_j V_j$。质心 $c_i=\sum_k m_kc_k/m_i$，惯量按 $I_i=\sum_k[I_k+m_k(\|d_k\|^2E-d_kd_k^\top)]$ 合成，$d_k=c_k-c_i$。八轴版本将活动爪的估算质量从 J7 分给 J8。网格用于显示，碰撞掩码关闭。惯量、夹持力与机械限位需要实机数据标定。转动轴对爪上点 $x$ 的线速度雅可比为 $J_{v,i}=a_i\times(x-p_i)$，角速度列为 $J_{\omega,i}=a_i$。
+
+仿真采用 $M(q)\ddot q+C(q,\dot q)\dot q+g(q)=\tau_{\rm servo}+\tau_{\rm passive}$，目标位置伺服为 $\tau_{\rm servo}=K_p(q_{\rm cmd}-q)-K_v\dot q$。步长 2 ms，`implicitfast` 对选定速度项做隐式线性化。J8 基准行程为 $\pm15^\circ$，仿真扭矩上限为 $2~\mathrm{N\,m}$，$K_p=2~\mathrm{N\,m/rad}$、$K_v=0.12~\mathrm{N\,m\,s/rad}$。增大刚度可减小位置误差并提高振荡风险，增大阻尼可减少超调并减慢响应。行程以仿真起始范围设定，实机应以机械止挡测量值校准。[models/arm4/arm4_final_gripper.xml#L129](models/arm4/arm4_final_gripper.xml#L129) [models/arm4/arm4_final_gripper.xml#L142](models/arm4/arm4_final_gripper.xml#L142)
+
+MuJoCo 3.4.0 已载入两种场景，各完成 2000 步正弦驱动及逐轴 0.1 rad 轴心、轴向与显示标记检查。模型资产遵循 Git 现行本地资产忽略规则。
+
+## 5. 零力示教与全重力补偿控制 (Zero-G Compliance)
 代码位置：[`ttt/dynamics_simulator.py#L347`](ttt/dynamics_simulator.py#L347)
 当将机械臂的虚拟刚度设定为零（$K_d = 0$）、虚拟惯量逼近本体惯量时，阻抗控制直接演化为**纯浮动零力重力补偿控制（Zero-G Floating Mode）**：
 $$\tau_{\text{applied}} = g(q) = \text{data.qfrc\_bias}$$
@@ -369,6 +469,65 @@ $$R(s_t, a_t) = r_{\text{dist}} + r_{\text{well}} + r_{\text{brake}} + r_{\text{
 - **优化器动量与方差矩完整复原**：完整加载 Adam 优化器的内部状态（一阶动量 $m_t$ 与二阶方差矩 $v_t$），避免优化器重置引起的学习率剧烈震荡与策略破坏；
 - **状态元数据连续累积**：自动继承全局累计步数、训练回合、历史最优平均定位误差与课程学习阶段（如已晋级阶段 2 则绝不退化至阶段 1）；每次训练得到新成果后自动覆写更新，供下次随时无缝继续优化。
 
+
+
+#### 4.7.4 PPO 奖励分解与动作平滑实验
+
+策略动作 $a_t$ 先裁剪至 $[-1,1]^7$，位置伺服目标为 $q_{\mathrm{cmd}}=\mathrm{clip}(q+0.05a_t,q_{\min},q_{\max})$，随后推进 MuJoCo 子步。$d=\|p^*-p\|_2$ 为末端位置误差，$u=\dot q/(2\,\mathrm{rad/s})$ 为无量纲速度。限位归一化 $z=2(q-q_{\min})/(q_{\max}-q_{\min}+10^{-8})-1$ 沿用原环境对 MuJoCo 关节位置数组视图的读取时机。[ttt/PPO/arm_env.py:340](ttt/PPO/arm_env.py#L340)
+
+十个分量求和为单步总奖励。连续距离引导和近场制动定义如下。[ttt/PPO/arm_env.py:74](ttt/PPO/arm_env.py#L74)
+
+$$
+\begin{aligned}
+r_{\rm dist}&=-1.5d+3e^{-d^2/[2(0.08)^2]}, &
+r_{\rm well}&=6e^{-d^2/[2(0.035)^2]},\\
+r_{\rm brake}&=-0.25\max(0,1-d/0.08)\|u\|_2^2, &
+r_{\rm bands}&=2\mathbf{1}_{d<0.040}+3\mathbf{1}_{d<0.025}+5\mathbf{1}_{d<0.015}+10\mathbf{1}_{d<0.010}.
+\end{aligned}
+$$
+
+$$
+\begin{aligned}
+r_{\Delta a}&=-c_\Delta\|a_t-a_{t-1}\|_2^2, &
+r_{\dot q}&=-0.05\|u\|_2^2,\\
+r_a&=-0.01\|a_t\|_2^2, &
+r_{\rm limit}&=-0.8\|\max(0,|z|-0.92)\|_2^2.
+\end{aligned}
+$$
+
+位姿模式使用四元数双覆盖下的最短角差 $\theta=2\arccos(|\mathrm{clip}(\langle Q,Q^*\rangle,-1,1)|)$，奖励为 $r_{\rm ori}=-1.5\theta+2e^{-\theta^2/[2(0.2)^2]}$，纯位置模式设为零。稳定计数 $s$ 在 $d<0.015$ 且 $\|\dot q\|_2<0.5\,\mathrm{rad/s}$ 时加一，在距离带内速度未达标时更新为 $\max(0,s-1)$，离开距离带时清零。$r_{\rm terminal}=30\mathbf{1}_{s\ge 8}$，超时截断独立计算。$\Delta a$ 在覆盖上一步动作之前计算，回合首步以零动作作为历史参考。[ttt/PPO/arm_env.py:368](ttt/PPO/arm_env.py#L368)
+
+$c_\Delta$ 的训练参数为 `--delta_coef`，默认 0.20，候选 0.50，实际取值随检查点保存。TensorBoard 的 `RewardTerms/*` 记录各已结束回合的分项均值，`Rollout/Episode_Reward` 记录累计回报。提高系数会增加指令突变的代价，可能降低近场动作差分，也可能拖慢收敛到目标。动作幅值描述指令大小，归一化速度描述关节实际运动，执行器机械功率需结合力矩与速度 $P=\tau^\top\dot q$ 计算。[ttt/PPO/train.py:507](ttt/PPO/train.py#L507) [ttt/PPO/train.py:310](ttt/PPO/train.py#L310) [ttt/PPO/train.py:407](ttt/PPO/train.py#L407)
+
+A/B 评估采用同训练预算和配对种子，固定独立测试初态、目标和近场窗口，比较终止成功率、终点误差、到达时间、近场覆盖率、动作差分 RMS 及实际关节速度曲线。RMS 为 $\sqrt{\sum_{t\in W}\|a_t-a_{t-1}\|_2^2/(7|W|)}$，其中 $W$ 为满足统一近场判据的步集合。
+
+
+#### 4.7.5 PPO 真机部署与 USART1 协议
+
+闭环路径为 **达妙电机反馈 → STM32H723 → USART1 → PC 观测与 ONNX Actor → USART1 批量位置目标 → STM32H723 双 FDCAN → 电机 MIT 阻抗内环**。训练留在 MuJoCo，真机先使用确定性 Actor 做推理。USART1 为 PA9 TX、PA10 RX，921600、8N1、无流控。使用与板端电平兼容的 USB–TTL 串口，交叉连接 TX/RX 和共地，板端与上位机之间保持单一串口控制端。[ttt/dm-motor-h7/Core/Src/usart.c:41](ttt/dm-motor-h7/Core/Src/usart.c#L41) [ttt/PPO/export_onnx.py:33](ttt/PPO/export_onnx.py#L33)
+
+串口帧为 `AA 55 CMD LEN DATA XOR`，LEN 仅计算载荷字节，XOR 为 CMD、LEN 与全部 DATA 的逐字节异或。实际状态结构以发送函数为准。[ttt/dm-motor-h7/main.c:181](ttt/dm-motor-h7/main.c#L181) [ttt/dm-motor-h7/main.c:209](ttt/dm-motor-h7/main.c#L209)
+
+| CMD | 方向 | 内容 |
+|---|---|---|
+| `F0 / F1` | 请求 / 回复 | 空载荷，测试帧分别为 `AA 55 F0 00 F0` 与 `AA 55 F1 00 F1` |
+| `30 / 81` | 请求 / 回复 | 请求空载荷。回复 LEN=`69`（105 字节），按 J1–J7 依序包含 7 个 15 字节记录，每轴为 `<BfffBB`，依次为状态、位置 °、速度 rad/s、力矩 N·m、MOS 温度、线圈温度 |
+| `14` | PC → MCU | LEN=`1C`，按 J1–J7 打包 `<7f`，单位 °，共 33 字节含帧头与校验 |
+| `82` | MCU → PC | 两字节载荷 `[原命令, 结果]`，0 成功、1 错误。批量位置 ACK 表示接受命令，固件只更新已使能轴 |
+| `04` | PC → MCU | 空载荷，软件失能请求。物理急停与重力轴失能后的支撑要独立验证 |
+
+接收端应按长度和异或校验从字节流拆帧，允许分片和粘包。固件定时上报周期 50 ms，另支持主动查询，回复与主动上报使用同一个 `81` 帧型，当前载荷没有序列号或各轴采样时间戳。固件只保留一个待处理命令槽，建议串行调度请求和位置命令，避免连续突发写入。按 8N1 计算，一次查询、状态、位置命令及 ACK 共 $5+110+33+7=155$ 字节，净线时约 $1.68$ ms，实际控制延迟还包含 USB、系统调度和 CAN 数据年龄。[ttt/dm-motor-h7/main.c:411](ttt/dm-motor-h7/main.c#L411) [ttt/dm-motor-h7/main.c:492](ttt/dm-motor-h7/main.c#L492) [ttt/dm-motor-h7/main.c:596](ttt/dm-motor-h7/main.c#L596) [ttt/dm-motor-h7/main.c:730](ttt/dm-motor-h7/main.c#L730)
+
+先逐轴校准并记录顺序、零位、方向和传动比。定义 $N_i>0$ 为串口反馈坐标每单位模型关节角的倍率，$s_i\in\{-1,1\}$ 为方向，$b_i$ 为模型零位对应的反馈角。模型坐标为 $q_i=s_i(\operatorname{rad}(p_i)-b_i)/N_i$、$\dot q_i=s_i v_i/N_i$。发送时采用逆映射 $p_{i,\rm cmd}=\operatorname{deg}(b_i+s_i N_iq_{i,\rm cmd})$。使用标定后的 $q$ 在 arm4 上做 FK 得到训练所用末端点位，目标也转换到同一模型基座坐标系。纯位置 Actor 的 float32 观测依次为 $[q_{norm},\dot q_{norm},p_{ee},p^*,p^*-p_{ee},d,a_{t-1}]$，共 31 维。位姿 Actor 在历史动作前插入四元数与角误差。位置归一化采用训练配置，速度采用 $\operatorname{clip}(\dot q/2,-1,1)$。[ttt/PPO/arm_env.py:265](ttt/PPO/arm_env.py#L265)
+
+MuJoCo 的 $10\times2$ ms 子步对应 50 Hz 策略。真机内环为 2 ms，默认参考速度上限 1.5 rad/s、加速度上限 3.5 rad/s²。固件先对参考速度和加速度限幅，再积分得到 $q_r$，以 $\tau=K_p(q_r-q)+K_d(\dot q_r-\dot q)$ 跟踪。默认 $K_p=3.0$、$K_d=0.35$，因此应使用实测动作响应在仿真复现参考整形、延迟、摩擦、负载与伺服差异。直接使用 50 ms 推送对应 20 Hz，若采用这个频率，应匹配仿真决策周期并重新评估策略。若保持 50 Hz，需验证主动反馈节拍和每轴数据年龄。[models/arm4/arm4.xml:54](models/arm4/arm4.xml#L54) [ttt/dm-motor-h7/main.c:100](ttt/dm-motor-h7/main.c#L100) [ttt/dm-motor-h7/main.c:639](ttt/dm-motor-h7/main.c#L639)
+
+验证顺序为串口 Ping → 状态解包 → 逐轴零位和符号标定 → 只读影子推理 → 单轴小幅点动 → 七轴受限闭环。上电闭环前，固件侧应能识别每轴 CAN 反馈超时与上位机命令超时，执行事先验证的安全状态，并对非有限值、机械限位和工作区异常独立保护。当前固件记录 CAN 反馈时间并执行温度保护，状态报文没有每轴新鲜度，现有主循环中未发现上位机指令超时处置。串口 ACK 和软件失能均需与实际状态和独立急停验证配合。[ttt/dm-motor-h7/main.c:349](ttt/dm-motor-h7/main.c#L349) [ttt/dm-motor-h7/main.c:625](ttt/dm-motor-h7/main.c#L625)
+
+
+上位机可以导入 `ttt.dm_motor_serial.DmMotorSerial`。用 `ping`、`request_joint_states` 和 `read_frame` 收发，收到 `81` 后将载荷交给 `decode_joint_states`。调用 `send_positions_deg` 时传入完成坐标映射和限位的七轴角度。串口打开需要 pySerial，默认单次等待 50 ms，读取超时由调用方处理。接收时间可用于判断主机侧数据是否停更，每轴 CAN 采样年龄仍需由固件提供。[ttt/dm_motor_serial/__init__.py:92](ttt/dm_motor_serial/__init__.py#L92) [ttt/dm_motor_serial/requirements.txt:1](ttt/dm_motor_serial/requirements.txt#L1)
+
+Windows 统一入口提供 PSO 交互仿真、PPO 已训练策略仿真和 Tracker 双目仿真三项。选择模式后可跳过外部连接，或输入 COM 口执行只读 Ping 与七轴帧检查。检查成功会释放串口并启动所选仿真，失败会显示错误并退出，可重新启动后选择离线模式。PONG 校验 MCU 联通，七轴状态帧校验协议结构。每轴实际反馈的新鲜度仍需用固件时间戳验证。[ttt/start.bat:8](ttt/start.bat#L8) [ttt/dm_motor_serial/__main__.py:23](ttt/dm_motor_serial/__main__.py#L23)
 
 ### 4.8 最大熵离线强化学习连续控制架构：SAC 智能体 (Soft Actor-Critic)
 架构设计全案文档：[	tt/SAC/README.md#L1](ttt/SAC/README.md#L1)；底层动力学执行器：[models/arm4/arm4.xml#L59](models/arm4/arm4.xml#L59)；场景目标小球：[models/arm4/scene.xml#L18](models/arm4/scene.xml#L18)；独立环境封装：[	tt/SAC/arm_env.py#L31](ttt/SAC/arm_env.py#L31)；SAC 核心算法引擎：[	tt/SAC/sac_agent.py#L31](ttt/SAC/sac_agent.py#L31)；持续训练主引擎：[	tt/SAC/train.py#L46](ttt/SAC/train.py#L33)；3D 交互推断程序：[	tt/SAC/test.py#L29](ttt/SAC/test.py#L34)；模型轻量化导出：[	tt/SAC/export_onnx.py#L35](ttt/SAC/export_onnx.py#L36)
@@ -532,5 +691,53 @@ machinearm/
 
 ### 工程内便携 Git
 
-本机原有 Espressif Git 缺少 HTTPS remote helper，因此仓库上传工具采用 Git for Windows 官方发布的 MinGit 便携版。下载压缩包保存在 `.cache/git-portable.zip`，解压文件保存在 `.cache/git-portable/`，不安装到系统目录，也不修改系统 PATH。官方来源为 https://github.com/git-for-windows/git/releases/latest 。上述下载文件与工具均受 [.gitignore:1](.gitignore#L1) 排除，不随源程序上传；删除该缓存后不影响已保存的源码，但再次使用此便携工具需重新准备。
-当前准备状态：便携 Git 下载尝试因网络连接被重置而失败，尚未成功安装或验证；上述路径为预定存放位置。源码已在本地建立提交，远程推送尚未完成。
+本机原有 Espressif Git 缺少 HTTPS remote helper，因此仓库上传工具采用 Git for Windows 官方发布的 MinGit 便携版。下载压缩包保存在 `.cache/git-portable-full.zip`，解压文件保存在 `.cache/git-portable/`，不安装到系统目录，也不修改系统 PATH。官方来源为 https://github.com/git-for-windows/git/releases/latest 。上述下载文件与工具均受 [.gitignore:1](.gitignore#L1) 排除，不随源程序上传；删除该缓存后不影响已保存的源码，但再次使用此便携工具需重新准备。
+便携 Git 已成功下载并解压，验证版本为 2.56.1.windows.1，HTTPS 上传组件已可用。远程推送通过本机 Git Credential Manager 完成 GitHub 认证；登录授权在本机进行，不应将密码或令牌写入工程文件。
+
+## Git 上传、下载与统一记录
+
+### 使用入口与记录范围
+
+双击工程根目录的 [git_sync.bat:1](git_sync.bat#L1)，打开图形窗口，点击上传、下载或检查同步状态按钮；带参数运行仍保留原命令行功能。入口使用 Anaconda t88，批处理文件以 GBK、无 BOM 保存；控制台切换 UTF-8 以显示中文。实际流程见 [git_sync.py:149](git_sync.py#L149)。不需要下载新依赖，优先使用工程内便携 Git，否则使用系统 Git，见 [git_sync.py:31](git_sync.py#L31)。
+
+所有经该入口执行的操作统一追加至根目录 `GIT_SYNC_LOG.txt`，UTF-8 编码，每行一条 JSON 记录；最新记录在文件末尾。记录含带时区时间、操作编号、上传/下载/检查类型、开始及最终结果、版本说明、操作前版本、本地完整提交号、实时远程提交号、未提交文件清单及同步判断。记录机制见 [git_sync.py:74](git_sync.py#L74)。开始记录后若进程或系统异常退出，同一编号可能只有“开始”记录，应重新检查，不能据此认定成功。日志不保存密码、令牌或 Git 原始认证输出。
+
+此日志为本机操作历史，不加入版本管理，以免每次写日志都产生新的待上传改动；依赖、缓存、训练产物继续受源码白名单排除，见 [.gitignore:1](.gitignore#L1)。网页、IDE、其他终端直接执行的 Git 操作不会自动写入此日志；后续统一使用上述入口。脚本不回填历史事件，也不后台定时同步。未来代操作也应使用此入口。
+
+### 同步判定与文件保护
+
+判断依据见 [git_sync.py:80](git_sync.py#L80)：只有实时查询成功、本地提交等于远程目标提交、当前处于目标分支且工作区干净，才标记“已同步”。提交相同但有未提交文件时，明确提示仍有本地改动未上传；提交不同时标记“未同步”；断网或查询失败标记“未知”，不把本机缓存的远程引用当作实时证明。检查范围为 Git 已跟踪或白名单允许的文件，忽略文件不参与判断。
+
+上传要求填写版本说明，会将所有未被忽略的新增、修改、删除暂存并创建提交，再推送到目标分支；没有新改动时只推送现有提交。上传前应确认允许的文件全部属于本次版本，见 [git_sync.py:113](git_sync.py#L113)。推送失败时本地提交仍保留，下次上传可以重试，不强制覆盖远程历史。
+
+下载要求工作区干净，仅接受快进更新；有本地修改或分支历史分叉时停止，不自动覆盖、不自动变基或创建合并提交。使用根目录 `.git_sync.lock` 防止并发操作；进程异常终止后，确认无同步操作运行再清理残留锁，见 [git_sync.py:149](git_sync.py#L149)。若最终结果为“未确认同步”，应恢复网络后重新检查；最终同步状态与操作结果需要一起阅读。
+
+### 可调参数
+
+| 参数 | 默认值 | 建议范围或使用约束 | 调整影响与位置 |
+|---|---|---|---|
+| `GIT_TIMEOUT` | 180 秒 | 60–600 秒 | 增大可容忍慢网和登录等待，但故障等待更久；减小会更早超时。[git_sync.py:27](git_sync.py#L27) |
+| `QUERY_TIMEOUT` | 30 秒 | 10–120 秒 | 增大可容忍慢查询；减小更容易出现“未知”。[git_sync.py:28](git_sync.py#L28) |
+| `REMOTE` / `BRANCH` | origin / main | 按实际仓库配置，保持本地分支一致 | 改变上传、下载及核验目标。[git_sync.py:29](git_sync.py#L29) |
+| `LOG_PATH` | 根目录 GIT_SYNC_LOG.txt | 保持为本地忽略文件 | 改动后历史会分散到不同文件，建议保持默认。[git_sync.py:26](git_sync.py#L26) |
+
+本功能只处理版本管理，不涉及机器人动力学、运动学、控制器或物理参数；既有核心算法专章保持原位。
+
+### 图形同步按钮、实时进度与历史记录
+
+[git_sync_gui.py:42](git_sync_gui.py#L42) 提供独立 Tkinter 窗口，无需启动机械臂仿真，也无需安装新依赖。双击 [git_sync.bat:1](git_sync.bat#L1) 打开窗口，填写版本说明后点击“同步到 GitHub（上传）”；“下载更新”和“检查同步状态”是独立按钮。上传仍包含全部未忽略的改动，使用前可点击检查按钮查看记录时的待提交清单。
+
+后台工作线程执行 Git，队列传递进度，主线程以 `POLL_MS=100` 毫秒刷新界面，避免网络操作冻结窗口。Git 标准错误流实时显示打包、压缩、写入对象等阶段的百分比；等待网络、认证或远程版本核验时使用活动进度条。阶段百分比不等于整个同步任务完成率；只有推送结束并核验实时远程版本后才显示最终结果。轮询参数可在 50–500 毫秒调整，减小更及时但增加刷新频率，增大则反馈更慢。见 [git_sync_gui.py:22](git_sync_gui.py#L22) 和 [git_sync.py:36](git_sync.py#L36)。同一操作运行时禁用按钮，并阻止正常关闭窗口；系统强制结束仍可能中断操作，重新打开后应检查状态。
+
+窗口展示最近一次有记录且版本核验一致的成功上传/下载时间、版本说明、版本号、文件新增/修改/删除清单，以及最近检查时的本地待提交文件。文件清单是操作前目标版本到操作后版本的净差异，不能表示每个中间提交的逐次编辑；历史对象不可用或操作前版本未知时会明确标注范围有限。旧日志缺少变更清单时不会补造记录，早期直接推送没有对应日志时显示暂无已记录成功传输，不代表从未上传。详情见 [git_sync_gui.py:103](git_sync_gui.py#L103)。当前进度中的认证信息进行脱敏，不写入统一历史日志。
+
+### 手动触发与历史时间的含义
+
+本工程此前没有配置周期性 Git 同步；原脚本只有手动上传、下载和状态检查，界面也不增加后台定时器。机械臂仿真是否运行与 Git 同步无关：用户可以在不启动仿真的情况下，由终端或同步窗口执行上传；关闭同步窗口后不会继续自动同步。保存源码只更新本地文件，不会自动提交或推送到 GitHub。
+
+提交时间是本地创建版本的时间，远程成功上传时间以核验后的传输日志时间为准，两者可以不同。状态检查只查询版本并写入本地日志，不会上传改动，也不会改变仓库内容。若没有当时的成功上传记录，不应根据提交时间或一次状态检查推断上传发生时间。
+
+
+### Git 同步回归验证
+
+在临时工作仓库和本地裸远程中验证了干净工作区状态检查、上传后提交一致、快进下载、脏工作区拒绝下载、分叉拒绝下载、空版本说明拒绝上传、并发锁和 JSON Lines 日志。批处理参数入口已验证能传递退出码，Tk 窗口已验证可初始化。上传和下载的行为见 [git_sync.py:114](git_sync.py#L114)，同步判定见 [git_sync.py:81](git_sync.py#L81)，锁与日志流程见 [git_sync.py:149](git_sync.py#L149)，窗口初始化见 [git_sync_gui.py:190](git_sync_gui.py#L190)。

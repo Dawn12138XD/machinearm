@@ -36,7 +36,7 @@ if CURRENT_DIR not in sys.path:
 if TTT_DIR not in sys.path:
     sys.path.insert(0, TTT_DIR)
 
-from arm_env import ArmEnv
+from arm_env import ArmEnv, DEFAULT_DELTA_COEF
 from ppo_agent import PPOAgent, RolloutBuffer
 
 try:
@@ -198,6 +198,7 @@ def train(args):
         max_episode_steps=args.max_episode_steps,
         substeps=10,
         delta_q_max=args.delta_q_max,
+        delta_coef=args.delta_coef,
     )
 
     state_dim = env.observation_space.shape[0]
@@ -306,6 +307,7 @@ def train(args):
             "recent_successes": list(recent_successes),
             "pose_mode": args.pose_mode,
             "timestamp": time.time(),
+            "delta_coef": env.delta_coef,
         }
         agent.save(path, extra_info=meta)
         if is_best:
@@ -325,6 +327,7 @@ def train(args):
 
     obs, info = env.reset()
     ep_reward = 0.0
+    ep_reward_terms = {}
     ep_steps = 0
     update_count = 0
     start_time = time.time()
@@ -349,6 +352,9 @@ def train(args):
 
                 obs = next_obs
                 ep_reward += reward
+                if writer:
+                    for name, value in step_info["reward_terms"].items():
+                        ep_reward_terms[name] = ep_reward_terms.get(name, 0.0) + value
 
                 if done:
                     episode_num += 1
@@ -398,6 +404,8 @@ def train(args):
 
                     if writer:
                         writer.add_scalar("Rollout/Episode_Reward", ep_reward, global_step)
+                        for name, total in ep_reward_terms.items():
+                            writer.add_scalar(f"RewardTerms/{name}", total / ep_steps, global_step)
                         writer.add_scalar("Rollout/Final_Distance_mm", final_dist_mm, global_step)
                         writer.add_scalar("Rollout/Success_Rate", succ_rate, global_step)
                         writer.add_scalar("Rollout/Curriculum_Stage", env.curriculum_stage, global_step)
@@ -418,6 +426,7 @@ def train(args):
 
                     obs, info = env.reset()
                     ep_reward = 0.0
+                    ep_reward_terms.clear()
                     ep_steps = 0
 
                 if steps_this_session >= target_session_steps:
@@ -495,6 +504,8 @@ def main():
     parser.add_argument("--vf_coef", type=float, default=0.50, help="价值损失权重 (默认 0.50)")
     parser.add_argument("--ent_coef", type=float, default=0.01, help="策略熵正则系数 (默认 0.01)")
     parser.add_argument("--delta_q_max", type=float, default=0.05, help="单步最大关节增量 (rad, 默认 0.05)")
+    parser.add_argument("--delta_coef", type=float, default=DEFAULT_DELTA_COEF,
+                        help="Action difference penalty weight (default: %(default)s)")
     parser.add_argument("--max_episode_steps", type=int, default=200, help="单回合最大步数 (默认 200)")
     parser.add_argument("--pose_mode", action="store_true", help="开启 6-DOF 全位姿控制模式 (默认 3-DOF 纯位置)")
     parser.add_argument("--render", action="store_true", help="在训练期间开启 3D 物理渲染窗口")
