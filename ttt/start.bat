@@ -20,7 +20,24 @@ if errorlevel 3 (
     goto quit
 )
 
+echo [1] arm4 original
+echo [2] arm4 final
+echo [3] arm4 final with gripper
+echo [Q] Quit
+choice /c 123Q /n /m "Select arm4 model: "
+if errorlevel 4 goto quit
+if errorlevel 3 (
+    set "ARM_VARIANT=arm4_final_gripper"
+) else if errorlevel 2 (
+    set "ARM_VARIANT=arm4_final"
+) else if errorlevel 1 (
+    set "ARM_VARIANT=arm4"
+) else (
+    goto quit
+)
+
 choice /c YN /n /m "Check external arm USART connection [Y/N]? "
+if errorlevel 3 goto quit
 if errorlevel 2 goto launch
 if not errorlevel 1 goto quit
 set "ARM_COM_PORT="
@@ -32,15 +49,15 @@ if errorlevel 1 goto done
 goto %ARM_MODE%
 
 :pso
-"%ARM_PYTHON%" ttt\main.py
+"%ARM_PYTHON%" ttt\main.py "%ARM_VARIANT%"
 goto done
 
 :ppo
-"%ARM_PYTHON%" ttt\PPO\test.py
+"%ARM_PYTHON%" ttt\PPO\test.py --arm4-variant "%ARM_VARIANT%"
 goto done
 
 :tracker
-"%ARM_PYTHON%" -m ttt.tracker.main --fallback --evaluate
+"%ARM_PYTHON%" -m ttt.tracker.main --fallback --evaluate --arm4-variant "%ARM_VARIANT%"
 goto done
 
 :missing_python

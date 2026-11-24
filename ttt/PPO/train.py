@@ -37,6 +37,7 @@ if TTT_DIR not in sys.path:
     sys.path.insert(0, TTT_DIR)
 
 from arm_env import ArmEnv, DEFAULT_DELTA_COEF
+from arm4_models import VARIANTS, ppo_artifact_dir
 from ppo_agent import PPOAgent, RolloutBuffer
 
 try:
@@ -199,6 +200,7 @@ def train(args):
         substeps=10,
         delta_q_max=args.delta_q_max,
         delta_coef=args.delta_coef,
+        model_name=args.arm4_variant,
     )
 
     state_dim = env.observation_space.shape[0]
@@ -226,8 +228,8 @@ def train(args):
     )
 
     # 3. 日志与权重目录
-    log_dir = os.path.join(CURRENT_DIR, "logs")
-    checkpoint_dir = os.path.join(CURRENT_DIR, "checkpoints")
+    log_dir = ppo_artifact_dir(CURRENT_DIR, "logs", args.arm4_variant)
+    checkpoint_dir = ppo_artifact_dir(CURRENT_DIR, "checkpoints", args.arm4_variant)
     os.makedirs(log_dir, exist_ok=True)
     os.makedirs(checkpoint_dir, exist_ok=True)
 
@@ -308,6 +310,7 @@ def train(args):
             "pose_mode": args.pose_mode,
             "timestamp": time.time(),
             "delta_coef": env.delta_coef,
+            "arm4_variant": args.arm4_variant,
         }
         agent.save(path, extra_info=meta)
         if is_best:
@@ -504,6 +507,7 @@ def main():
     parser.add_argument("--vf_coef", type=float, default=0.50, help="价值损失权重 (默认 0.50)")
     parser.add_argument("--ent_coef", type=float, default=0.01, help="策略熵正则系数 (默认 0.01)")
     parser.add_argument("--delta_q_max", type=float, default=0.05, help="单步最大关节增量 (rad, 默认 0.05)")
+    parser.add_argument("--arm4-variant", choices=VARIANTS, default="arm4")
     parser.add_argument("--delta_coef", type=float, default=DEFAULT_DELTA_COEF,
                         help="Action difference penalty weight (default: %(default)s)")
     parser.add_argument("--max_episode_steps", type=int, default=200, help="单回合最大步数 (默认 200)")

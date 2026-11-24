@@ -69,6 +69,7 @@ if TTT_DIR not in sys.path:
     sys.path.insert(0, TTT_DIR)
 
 from arm_env import ArmEnv
+from arm4_models import VARIANTS, ppo_artifact_dir
 from ppo_agent import ActorCritic
 
 
@@ -131,7 +132,7 @@ def make_key_callback(env, sim, viewer_holder):
     return key_callback
 
 
-def run_interactive(model_path: str, pose_mode: bool = False):
+def run_interactive(model_path: str, pose_mode: bool = False, model_name: str = "arm4"):
     """启动 3D 交互式可视化验证视窗"""
     print("=" * 70)
     print("     MuJoCo 7-DOF 机械臂 PPO 策略 3D 交互推断与跟随系统启动     ")
@@ -145,7 +146,7 @@ def run_interactive(model_path: str, pose_mode: bool = False):
     print("   5. 【焦点重绑】按 [T] 键可随时将鼠标扰动焦点重新锁定至目标红球")
     print("=" * 70 + "\n")
 
-    env = ArmEnv(pose_mode=pose_mode, render_mode="none")
+    env = ArmEnv(pose_mode=pose_mode, render_mode="none", model_name=model_name)
     state_dim = env.observation_space.shape[0]
     action_dim = env.action_space.shape[0]
 
@@ -218,7 +219,7 @@ def run_interactive(model_path: str, pose_mode: bool = False):
             # 5. 终端状态回显与 HUD 同步
             now = time.time()
             if now - last_t > 0.2:
-                ee_p = sim.data.xpos[sim.ee_body_id]
+                ee_p = sim.end_effector_position()
                 t_p = env.target_pos
                 dist_mm = step_info["dist_mm"]
                 tag = "【已达标】" if dist_mm < 15.0 else "【追赶中】"
@@ -251,13 +252,13 @@ def run_interactive(model_path: str, pose_mode: bool = False):
     print("\n评估视窗已安全关闭。")
 
 
-def run_benchmark(model_path: str, n_trials: int = 50, pose_mode: bool = False):
+def run_benchmark(model_path: str, n_trials: int = 50, pose_mode: bool = False, model_name: str = "arm4"):
     """自动化泛化基准评测 (压力测试)"""
     print("=" * 70)
     print(f"      启动 PPO 逆解与控制算法自动化全域基准评测 (共 {n_trials} 轮)      ")
     print("=" * 70)
 
-    env = ArmEnv(pose_mode=pose_mode, render_mode="none")
+    env = ArmEnv(pose_mode=pose_mode, render_mode="none", model_name=model_name)
     state_dim = env.observation_space.shape[0]
     action_dim = env.action_space.shape[0]
 
@@ -316,6 +317,7 @@ def run_benchmark(model_path: str, n_trials: int = 50, pose_mode: bool = False):
 
 def main():
     parser = argparse.ArgumentParser(description="PPO Evaluation and 3D Test")
+    parser.add_argument("--arm4-variant", choices=VARIANTS, default="arm4")
     parser.add_argument("--model", type=str, default="", help="待评测模型路径 (默认自动寻找 checkpoints/best_model.pt)")
     parser.add_argument("--benchmark", action="store_true", help="运行 50 轮全域基准压力测试")
     parser.add_argument("--trials", type=int, default=50, help="基准评测轮数")
@@ -325,14 +327,15 @@ def main():
 
     model_path = args.model
     if not model_path:
-        best_p = os.path.join(CURRENT_DIR, "checkpoints", "best_model.pt")
-        latest_p = os.path.join(CURRENT_DIR, "checkpoints", "latest_model.pt")
+        checkpoint_dir = ppo_artifact_dir(CURRENT_DIR, "checkpoints", args.arm4_variant)
+        best_p = os.path.join(checkpoint_dir, "best_model.pt")
+        latest_p = os.path.join(checkpoint_dir, "latest_model.pt")
         model_path = best_p if os.path.exists(best_p) else latest_p
 
     if args.benchmark:
-        run_benchmark(model_path, n_trials=args.trials, pose_mode=args.pose_mode)
+        run_benchmark(model_path, n_trials=args.trials, pose_mode=args.pose_mode, model_name=args.arm4_variant)
     else:
-        run_interactive(model_path, pose_mode=args.pose_mode)
+        run_interactive(model_path, pose_mode=args.pose_mode, model_name=args.arm4_variant)
 
 
 if __name__ == "__main__":

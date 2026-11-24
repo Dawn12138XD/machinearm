@@ -15,6 +15,11 @@ import time
 from dataclasses import dataclass
 from typing import List, Tuple, Optional
 import numpy as np
+
+if __package__:
+    from .arm4_models import arm_dofs, tcp_position, tcp_site
+else:
+    from arm4_models import arm_dofs, tcp_position, tcp_site
 import mujoco
 
 
@@ -45,7 +50,8 @@ class TrajectoryController:
         """
         self.model = model
         self.data = mujoco.MjData(model)
-        self.nu = model.nu
+        self.nu = arm_dofs(model)
+        self.ee_site_id = tcp_site(model) if ee_body_name == "joint7" else -1
 
         # 1. 检索末端刚体编号
         try:
@@ -90,7 +96,7 @@ class TrajectoryController:
         q_clamped = self.clamp_joints_rad(q_rad)
         self.data.qpos[:self.nu] = q_clamped
         mujoco.mj_kinematics(self.model, self.data)
-        return np.copy(self.data.xpos[self.ee_body_id])
+        return np.copy(tcp_position(self.data, self.ee_body_id, self.ee_site_id))
 
     # --------------------------------------------------------------------------
     # 带限位全约束的 PSO 逆运动学全局寻优
@@ -147,7 +153,7 @@ class TrajectoryController:
         def evaluate(q_vec: np.ndarray) -> Tuple[float, float]:
             self.data.qpos[:self.nu] = q_vec
             mujoco.mj_kinematics(self.model, self.data)
-            ee_p = self.data.xpos[self.ee_body_id]
+            ee_p = tcp_position(self.data, self.ee_body_id, self.ee_site_id)
             dist = float(np.linalg.norm(ee_p - target_pos))
             if q_current_rad is not None:
                 # 欧式空间几何残差 + 关节角变化范数正则项

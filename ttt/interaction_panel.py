@@ -63,7 +63,7 @@ class InteractionPanel:
         self.nu = simulator.nu
 
         self.root.title(f"MuJoCo 7-DOF 机械臂智能控制与目标交互系统 - [{self.sim.model_name}]")
-        self.root.geometry("750x760")
+        self.root.geometry(f"750x{760 + 42 * (self.nu - 7)}")
         self.root.minsize(720, 720)
         self.root.configure(bg="#f3f4f6")
 
@@ -118,7 +118,7 @@ class InteractionPanel:
     def _build_joint_controls(self):
         """机械臂 7-DOF 关节独立微调按钮组与滑动条"""
         joint_frame = tk.LabelFrame(
-            self.root, text=" 机械臂 7-DOF 关节角度控制 (Joint Angle Controls) ",
+            self.root, text=" 关节角度控制 (Joint Angle Controls) ",
             font=("微软雅黑", 9, "bold"), bg="#f3f4f6", padx=8, pady=3
         )
         joint_frame.pack(fill="x", padx=12, pady=(4, 2))
@@ -127,7 +127,7 @@ class InteractionPanel:
             row_frame = tk.Frame(joint_frame, bg="#ffffff", bd=1, relief="solid", padx=6, pady=2)
             row_frame.pack(fill="x", pady=1)
 
-            name_text, desc_text = JOINT_NAMES[i] if i < len(JOINT_NAMES) else (f"Joint {i+1}", "")
+            name_text, desc_text = JOINT_NAMES[i] if i < len(JOINT_NAMES) else (f"Joint {i+1}", "Gripper" if i == 7 else "")
             min_d, max_d = self.sim.q_min_deg[i], self.sim.q_max_deg[i]
 
             lbl_title = tk.Label(
@@ -462,7 +462,7 @@ class InteractionPanel:
         # 调用轨迹控制器完成带限位全约束规划
         plan_res: TrajectoryPlanResult = self.tc.plan_pso_trajectory(
             target_pos=target_pos,
-            q_current_deg=q_curr_deg,
+            q_current_deg=q_curr_deg[:self.tc.nu],
             duration=2.0,
             control_hz=50.0,
             n_particles=60,
@@ -484,8 +484,13 @@ class InteractionPanel:
         def on_finished_callback():
             self.root.after(0, lambda: self.btn_pso.config(state="normal", text="🧬 粒子群 (PSO) 智能逼近"))
 
+        auxiliary_deg = q_curr_deg[self.tc.nu:]
+        trajectory_deg = np.column_stack((
+            plan_res.trajectory_deg,
+            np.broadcast_to(auxiliary_deg, (len(plan_res.trajectory_deg), len(auxiliary_deg))),
+        ))
         self.sim.execute_trajectory_stream(
-            trajectory_deg=plan_res.trajectory_deg,
+            trajectory_deg=trajectory_deg,
             dt=0.02,
             on_step=on_step_callback,
             on_finished=on_finished_callback,

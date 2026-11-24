@@ -30,7 +30,8 @@ def joint_panel(rig):
                     scale.configure(state="disabled")
 
         ttk.Checkbutton(frame, text="Enable servos", variable=enabled, command=toggle).pack()
-        for name, index in zip(JOINT_NAMES, ids):
+        for offset, index in enumerate(ids):
+            name = JOINT_NAMES[offset] if offset < len(JOINT_NAMES) else ("J8", "Gripper")
             lower, upper = np.rad2deg(rig.model.actuator_ctrlrange[index])
 
             def command(value, actuator=index):

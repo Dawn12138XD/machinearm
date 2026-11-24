@@ -516,6 +516,8 @@ A/B 评估采用同训练预算和配对种子，固定独立测试初态、目�
 | `82` | MCU → PC | 两字节载荷 `[原命令, 结果]`，0 成功、1 错误。批量位置 ACK 表示接受命令，固件只更新已使能轴 |
 | `04` | PC → MCU | 空载荷，软件失能请求。物理急停与重力轴失能后的支撑要独立验证 |
 
+**角度目标与 MIT 参数的分工。** 启动器的联通检查仅发送 `0xF0` 和 `0x30`。上位机显式调用位置接口时，每帧 `0x14` 发送同一时刻的七个绝对电机目标角度，不附带时间戳、轨迹系数、期望速度、刚度、阻尼或前馈力矩。如果接入 PSO 五次轨迹，发送的是按上位机节拍逐帧取样并映射到电机坐标的角度向量。STM32 将接收到的角度转为弧度，经参考速度和加速度限幅后，在 2 ms 控制周期内经 FDCAN 发送 MIT 五元组 $(p_{ref},v_{ref},K_p,K_d,0)$。固件另有 `0x11` 单轴 MIT 全参数命令，其处理函数直接发送一帧，不修改周期控制所使用的参考量与增益，后续周期仍会发送正常的 MIT 控制帧。[ttt/dm_motor_serial/__main__.py:30](ttt/dm_motor_serial/__main__.py#L30) [ttt/dm_motor_serial/__init__.py:139](ttt/dm_motor_serial/__init__.py#L139) [ttt/dm-motor-h7/main.c:532](ttt/dm-motor-h7/main.c#L532) [ttt/dm-motor-h7/main.c:639](ttt/dm-motor-h7/main.c#L639)
+
 接收端应按长度和异或校验从字节流拆帧，允许分片和粘包。固件定时上报周期 50 ms，另支持主动查询，回复与主动上报使用同一个 `81` 帧型，当前载荷没有序列号或各轴采样时间戳。固件只保留一个待处理命令槽，建议串行调度请求和位置命令，避免连续突发写入。按 8N1 计算，一次查询、状态、位置命令及 ACK 共 $5+110+33+7=155$ 字节，净线时约 $1.68$ ms，实际控制延迟还包含 USB、系统调度和 CAN 数据年龄。[ttt/dm-motor-h7/main.c:411](ttt/dm-motor-h7/main.c#L411) [ttt/dm-motor-h7/main.c:492](ttt/dm-motor-h7/main.c#L492) [ttt/dm-motor-h7/main.c:596](ttt/dm-motor-h7/main.c#L596) [ttt/dm-motor-h7/main.c:730](ttt/dm-motor-h7/main.c#L730)
 
 先逐轴校准并记录顺序、零位、方向和传动比。定义 $N_i>0$ 为串口反馈坐标每单位模型关节角的倍率，$s_i\in\{-1,1\}$ 为方向，$b_i$ 为模型零位对应的反馈角。模型坐标为 $q_i=s_i(\operatorname{rad}(p_i)-b_i)/N_i$、$\dot q_i=s_i v_i/N_i$。发送时采用逆映射 $p_{i,\rm cmd}=\operatorname{deg}(b_i+s_i N_iq_{i,\rm cmd})$。使用标定后的 $q$ 在 arm4 上做 FK 得到训练所用末端点位，目标也转换到同一模型基座坐标系。纯位置 Actor 的 float32 观测依次为 $[q_{norm},\dot q_{norm},p_{ee},p^*,p^*-p_{ee},d,a_{t-1}]$，共 31 维。位姿 Actor 在历史动作前插入四元数与角误差。位置归一化采用训练配置，速度采用 $\operatorname{clip}(\dot q/2,-1,1)$。[ttt/PPO/arm_env.py:265](ttt/PPO/arm_env.py#L265)
@@ -528,6 +530,17 @@ MuJoCo 的 $10\times2$ ms 子步对应 50 Hz 策略。真机内环为 2 ms，默
 上位机可以导入 `ttt.dm_motor_serial.DmMotorSerial`。用 `ping`、`request_joint_states` 和 `read_frame` 收发，收到 `81` 后将载荷交给 `decode_joint_states`。调用 `send_positions_deg` 时传入完成坐标映射和限位的七轴角度。串口打开需要 pySerial，默认单次等待 50 ms，读取超时由调用方处理。接收时间可用于判断主机侧数据是否停更，每轴 CAN 采样年龄仍需由固件提供。[ttt/dm_motor_serial/__init__.py:92](ttt/dm_motor_serial/__init__.py#L92) [ttt/dm_motor_serial/requirements.txt:1](ttt/dm_motor_serial/requirements.txt#L1)
 
 Windows 统一入口提供 PSO 交互仿真、PPO 已训练策略仿真和 Tracker 双目仿真三项。选择模式后可跳过外部连接，或输入 COM 口执行只读 Ping 与七轴帧检查。检查成功会释放串口并启动所选仿真，失败会显示错误并退出，可重新启动后选择离线模式。PONG 校验 MCU 联通，七轴状态帧校验协议结构。每轴实际反馈的新鲜度仍需用固件时间戳验证。[ttt/start.bat:8](ttt/start.bat#L8) [ttt/dm_motor_serial/__main__.py:23](ttt/dm_motor_serial/__main__.py#L23)
+
+
+#### 4.7.6 arm4 变体与旋转夹爪适配
+
+统一启动菜单依次选择仿真模式、arm4 变体和可选 USART 联通检查。原版、最终版、最终带夹爪版的单臂入口分别加载 `scene.xml`、`scene_final.xml`、`scene_final_gripper.xml`。Tracker 保留双目场景及其标定，通过同一变体表挂载两个所选机械臂本体。模型 XML 与 mesh 从本地 `models/arm4` 读取。[ttt/start.bat:27](ttt/start.bat#L27) [ttt/arm4_models.py:11](ttt/arm4_models.py#L11) [ttt/tracker/simulation.py:66](ttt/tracker/simulation.py#L66)
+
+夹爪模型含七个臂轴和一个独立旋转夹爪轴 $q_8$。交互控制可单独调节第八轴。夹爪位置伺服的目标限位为 $\pm0.261799\,\mathrm{rad}$（约 $\pm15^\circ$），$K_p=2\,\mathrm{N\,m/rad}$，$K_v=0.12\,\mathrm{N\,m\,s/rad}$，关节执行力矩限幅为 $\pm2\,\mathrm{N\,m}$。其执行器输出服从 $\tau_8=\operatorname{clip}(K_p(q_{8,d}-q_8)-K_v\dot q_8,-2,2)$，与其余关节一起由 $2\,\mathrm{ms}$ 的 `implicitfast` 步长推进。提高刚度增强目标跟踪并可能加剧振荡，增大阻尼可抑制振荡但会降低响应速度。[models/arm4/arm4_final_gripper.xml:115](models/arm4/arm4_final_gripper.xml#L115) [models/arm4/arm4_final_gripper.xml:129](models/arm4/arm4_final_gripper.xml#L129) [models/arm4/arm4_final_gripper.xml:142](models/arm4/arm4_final_gripper.xml#L142)
+
+带夹爪版使用刚性安装于第七连杆的 `gripper_reference` 站点作为末端位置，$p_{TCP}=p_7+R_7r_{TCP}$。参考点随臂轴运动，夹爪轴自身转动时参考点在第七连杆坐标系中保持固定。PSO 在七维臂轴空间求解，并在轨迹中保持夹爪指令。PPO 维持七维动作和 31/36 维观测，夹爪固定位于模型初始参考角，位姿观测沿用第七连杆姿态。夹爪版 PPO 任务为工具点到达，夹持任务需要独立的观测、动作与奖励定义。[models/arm4/arm4_final_gripper.xml:113](models/arm4/arm4_final_gripper.xml#L113) [ttt/dynamics_simulator.py:99](ttt/dynamics_simulator.py#L99) [ttt/interaction_panel.py:487](ttt/interaction_panel.py#L487) [ttt/PPO/arm_env.py:354](ttt/PPO/arm_env.py#L354)
+
+PPO 训练和推断按变体查找权重。原版沿用既有目录，两个最终版使用各自的检查点和日志子目录。夹爪几何与载荷会改变动力学响应及工具点位，正式评估应使用对应变体训练的权重。USART 插件的批量命令和反馈仍使用固件的七轴格式。[ttt/PPO/train.py:510](ttt/PPO/train.py#L510) [ttt/PPO/test.py:320](ttt/PPO/test.py#L320)
 
 ### 4.8 最大熵离线强化学习连续控制架构：SAC 智能体 (Soft Actor-Critic)
 架构设计全案文档：[	tt/SAC/README.md#L1](ttt/SAC/README.md#L1)；底层动力学执行器：[models/arm4/arm4.xml#L59](models/arm4/arm4.xml#L59)；场景目标小球：[models/arm4/scene.xml#L18](models/arm4/scene.xml#L18)；独立环境封装：[	tt/SAC/arm_env.py#L31](ttt/SAC/arm_env.py#L31)；SAC 核心算法引擎：[	tt/SAC/sac_agent.py#L31](ttt/SAC/sac_agent.py#L31)；持续训练主引擎：[	tt/SAC/train.py#L46](ttt/SAC/train.py#L33)；3D 交互推断程序：[	tt/SAC/test.py#L29](ttt/SAC/test.py#L34)；模型轻量化导出：[	tt/SAC/export_onnx.py#L35](ttt/SAC/export_onnx.py#L36)

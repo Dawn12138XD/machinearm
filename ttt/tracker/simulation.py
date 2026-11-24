@@ -8,6 +8,8 @@ from pathlib import Path
 import mujoco as mj
 import numpy as np
 
+from ttt.arm4_models import arm4_path
+
 HERE = Path(__file__).resolve().parent
 OPTICAL = np.diag([1., -1., -1.])
 ARM_POSITIONS = {"left": (-.22, .25, -.05), "right": (.22, .25, -.05)}
@@ -19,7 +21,7 @@ class Rig:
     groups: side -> actuator IDs. width/height: actual RGB dimensions.
     """
 
-    def __init__(self, width=1280, height=720, dual=True):
+    def __init__(self, width=1280, height=720, dual=True, model_name="arm4"):
         self.width, self.height = width, height
         spec = mj.MjSpec.from_file(str(HERE / "scene.xml"))
         base_model = spec.compile()
@@ -48,7 +50,7 @@ class Rig:
             transform[:3, 3] = position
             self.arms[side] = transform
             if dual:
-                self.attach_arm(spec, side, self.camera @ transform, group)
+                self.attach_arm(spec, side, self.camera @ transform, group, model_name)
         self.model = spec.compile()
         self.data = mj.MjData(self.model)
         self.groups = {
@@ -61,8 +63,8 @@ class Rig:
         self.renderer = mj.Renderer(self.model, height=height, width=width)
 
     @staticmethod
-    def attach_arm(spec, side, world_from_arm, group):
-        arm = mj.MjSpec.from_file(str(HERE.parents[1] / "models/arm4/arm4.xml"))
+    def attach_arm(spec, side, world_from_arm, group, model_name="arm4"):
+        arm = mj.MjSpec.from_file(str(arm4_path(model_name, scene=False)))
         arm.body("base_link").pos = [0, 0, 0]
         for actuator in arm.actuators:
             actuator.group = group

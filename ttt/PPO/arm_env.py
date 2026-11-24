@@ -192,13 +192,13 @@ class ArmEnv(gym.Env):
 
         self.model = self.simulator.model
         self.data = self.simulator.data
-        self.nu = self.simulator.nu  # 7-DOF
+        self.nu = self.controller.nu  # 7-DOF
         self.ee_body_id = self.simulator.ee_body_id
         self.target_body_id = self.simulator.target_body_id
 
         # 2. 读取关节物理极限
-        self.q_min = np.copy(self.simulator.q_min_rad)
-        self.q_max = np.copy(self.simulator.q_max_rad)
+        self.q_min = np.copy(self.simulator.q_min_rad[:self.nu])
+        self.q_max = np.copy(self.simulator.q_max_rad[:self.nu])
         self.q_range = self.q_max - self.q_min
         self.q_mid = (self.q_max + self.q_min) / 2.0
         self.qvel_max = QVEL_SCALE  # Joint velocity normalization scale (rad/s)
@@ -273,7 +273,7 @@ class ArmEnv(gym.Env):
         qvel_norm = np.clip(qvel / self.qvel_max, -1.0, 1.0)
 
         # 3. 末端实际三维世界坐标与目标小球坐标 (各 3 维)
-        ee_pos = np.copy(self.data.xpos[self.ee_body_id])
+        ee_pos = np.copy(self.simulator.end_effector_position())
         target_pos = np.copy(self.target_pos)
 
         # 4. 末端相对误差与标量几何间距 (3 维 + 1 维)
@@ -322,7 +322,9 @@ class ArmEnv(gym.Env):
             init_q = np.zeros(self.nu, dtype=np.float64)
 
         # 3. 极速无头重置物理上下文 (复用 DynamicsSimulator)
-        self.simulator.reset_headless(initial_qpos_rad=init_q, target_pos=self.target_pos)
+        initial_qpos = self.model.qpos0[:self.simulator.nu].copy()
+        initial_qpos[:self.nu] = init_q
+        self.simulator.reset_headless(initial_qpos_rad=initial_qpos, target_pos=self.target_pos)
 
         obs = self._get_obs()
         init_dist = float(self.simulator.ee_dist)
@@ -349,14 +351,16 @@ class ArmEnv(gym.Env):
         target_q = np.clip(curr_q + delta_q, self.q_min, self.q_max)
 
         # 2. 底层无头物理子步推进 (复用 DynamicsSimulator，执行 10 次 500Hz 隐式快速积分)
-        self.simulator.step_headless(target_deg=np.rad2deg(target_q), n_substeps=self.substeps)
+        servo_target = self.model.qpos0[:self.simulator.nu].copy()
+        servo_target[:self.nu] = target_q
+        self.simulator.step_headless(target_deg=np.rad2deg(servo_target), n_substeps=self.substeps)
 
         # 若处于可视化模式，同步刷新 3D 视窗
         if self.render_mode == "human":
             self.render()
 
         # 3. 计算物理与几何指标
-        ee_pos = self.data.xpos[self.ee_body_id]
+        ee_pos = self.simulator.end_effector_position()
         delta_p = self.target_pos - ee_pos
         dist = float(np.linalg.norm(delta_p))
         if dist < self.min_dist:

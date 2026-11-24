@@ -111,6 +111,9 @@ def run(rig, service, args, output):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    from ttt.arm4_models import VARIANTS
+
+    parser.add_argument("--arm4-variant", choices=VARIANTS, default="arm4")
     parser.add_argument("--config", type=Path, default=HERE / "default.yaml")
     parser.add_argument("--weights", type=Path)
     parser.add_argument("--stereo-only", action="store_true")
@@ -131,7 +134,7 @@ def main(argv=None):
     width, height = (640, 480) if args.fallback else (camera["width"], camera["height"])
     if not (0 < width <= 1280 and 0 < height <= 720 and camera["target_pair_fps"] > 0):
         parser.error("Image dimensions must fit the 1280x720 buffer and pair FPS must be positive")
-    rig = Rig(width, height, dual=not args.stereo_only)
+    rig = Rig(width, height, dual=not args.stereo_only, model_name=args.arm4_variant)
     try:
         if args.check_camera:
             check_camera(rig)

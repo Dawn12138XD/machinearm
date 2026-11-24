@@ -19,6 +19,11 @@ import time
 import threading
 from typing import Callable, Optional, Tuple, List
 import numpy as np
+
+if __package__:
+    from .arm4_models import VARIANTS, arm4_path, tcp_position, tcp_site
+else:
+    from arm4_models import VARIANTS, arm4_path, tcp_position, tcp_site
 import mujoco
 import mujoco.viewer
 
@@ -49,6 +54,7 @@ class DynamicsSimulator:
         # 1. 载入 MuJoCo 动力学模型与数据上下文
         self.model = mujoco.MjModel.from_xml_path(self.scene_path)
         self.data = mujoco.MjData(self.model)
+        self.ee_site_id = tcp_site(self.model)
         self.nu = self.model.nu  # 驱动自由度 (7)
 
         # 2. 读取各关节物理硬限位 (度与弧度)
@@ -90,10 +96,20 @@ class DynamicsSimulator:
         # 视窗引用
         self.viewer_handle: Optional[mujoco.viewer.Handle] = None
 
+    def end_effector_position(self):
+        return tcp_position(self.data, self.ee_body_id, self.ee_site_id)
+
     @staticmethod
     def _resolve_scene_path(scene_path: Optional[str], model_name: str) -> str:
-        if scene_path and os.path.exists(scene_path):
+        if scene_path is not None:
+            if not os.path.isfile(scene_path):
+                raise FileNotFoundError(scene_path)
             return os.path.abspath(scene_path)
+        if model_name in VARIANTS:
+            path = arm4_path(model_name)
+            if not path.is_file():
+                raise FileNotFoundError(path)
+            return str(path)
         cur_dir = os.path.dirname(os.path.abspath(__file__))
         path = os.path.abspath(os.path.join(cur_dir, "..", "models", model_name, "scene.xml"))
         if not os.path.exists(path):
@@ -366,7 +382,7 @@ class DynamicsSimulator:
                     mujoco.mj_step(self.model, self.data)
 
                     # 4. 实时解算末端几何空间坐标与欧式距离
-                    curr_ee_pos = np.copy(self.data.xpos[self.ee_body_id])
+                    curr_ee_pos = self.end_effector_position().copy()
                     curr_dist = float(np.linalg.norm(curr_ee_pos - self.target_pos))
                     with self.lock:
                         self.ee_pos[:] = curr_ee_pos
@@ -434,7 +450,7 @@ class DynamicsSimulator:
                     self.model.body("target_point").pos[:] = target_pos
 
         mujoco.mj_forward(self.model, self.data)
-        curr_ee_pos = np.copy(self.data.xpos[self.ee_body_id])
+        curr_ee_pos = self.end_effector_position().copy()
         with self.lock:
             self.ee_pos[:] = curr_ee_pos
             self.ee_dist = float(np.linalg.norm(curr_ee_pos - self.target_pos))
@@ -456,7 +472,7 @@ class DynamicsSimulator:
             mujoco.mj_step(self.model, self.data)
 
         curr_qpos = self.data.qpos[:self.nu]
-        curr_ee_pos = np.copy(self.data.xpos[self.ee_body_id])
+        curr_ee_pos = self.end_effector_position().copy()
         with self.lock:
             self.actual_deg[:] = np.rad2deg(curr_qpos)
             self.ee_pos[:] = curr_ee_pos
