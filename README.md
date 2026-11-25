@@ -186,6 +186,18 @@ $$\left[ M(q) - h \frac{\partial \tau_{\text{act}}}{\partial v} \right] \Delta v
 
 ---
 
+#### MuJoCo Playground 独立仿真验证
+
+`mujoco_playground/` 保存官方主分支源码快照 `7c2f1c01bd30ff3be20086118ca6b4deadb0f42b`。主分支 1.1.0 要求 Python 3.12–3.14、MuJoCo 4.0+ 和 PyTorch 2.7+，见 [mujoco_playground/pyproject.toml:5](mujoco_playground/pyproject.toml#L5) 与 [mujoco_playground/pyproject.toml:20](mujoco_playground/pyproject.toml#L20)。本地验收选用兼容 Python 3.11 的 `playground 0.0.5`。隔离环境位于 `.cache/playground-t88`，继承 Anaconda t88 的 MuJoCo 3.4.0 与 NumPy，额外依赖装在隔离环境中。关键版本统一记录在 [.cache/playground-constraints.txt:1](.cache/playground-constraints.txt#L1)。
+
+[mujoco_playground/run_cartpole_t88.bat:1](mujoco_playground/run_cartpole_t88.bat#L1) 运行兼容版自带的 `CartpoleBalance`。环境重置后在 JAX CPU 后端编译并反复执行零输入状态转移。设 $s_k$ 为仿真状态、$u_k=0$ 为执行器命令，控制步进为 $s_{k+1}=\Phi_{h}^{N}(s_k,u_k)$，其中 $N=\operatorname{round}(\Delta t_{\mathrm{ctrl}}/h)$，$h$ 是物理子步长。默认 $h=\Delta t_{\mathrm{ctrl}}=0.01\,\mathrm{s}$，一次控制步包含一个物理子步，100 步对应 1 秒。验收检查观测和奖励的有限性，覆盖环境重置、JIT 编译与物理步进。子步实现见 [.cache/playground-t88/Lib/site-packages/mujoco_playground/_src/mjx_env.py:155](.cache/playground-t88/Lib/site-packages/mujoco_playground/_src/mjx_env.py#L155)，任务配置见 [.cache/playground-t88/Lib/site-packages/mujoco_playground/_src/dm_control_suite/cartpole.py:46](.cache/playground-t88/Lib/site-packages/mujoco_playground/_src/dm_control_suite/cartpole.py#L46)。
+
+固定控制周期时，缩小 `sim_dt` 并保持 `ctrl_dt/sim_dt` 为整数可增加物理子步数，提高时间分辨率，同时增加开销。增大 `ctrl_dt` 会减慢动作更新。示例采用上游默认值。主工程 arm4 的 `implicitfast` 步长为 0.002 秒，见 [models/arm4/arm4.xml:54](models/arm4/arm4.xml#L54)。
+
+本地 CPU 验收中，`CartpoleBalance` 完成 100 步，末步观测维度为 5，奖励约为 0.53894。原 t88 环境加载 arm4 完成 100 步，7 个关节的位置均为有限值，仿真时间达到 0.2 秒。兼容版导入所需的 Menagerie 模型资源使用上游固定提交 `14ceccf557cc47240202f2354d684eca58ff8de4`，已部署在隔离环境的 `external_deps` 中，见 [.cache/playground-t88/Lib/site-packages/mujoco_playground/_src/mjx_env.py:34](.cache/playground-t88/Lib/site-packages/mujoco_playground/_src/mjx_env.py#L34)。
+
+`PandaPickCube` 也通过 CPU 仿真验收。默认控制周期 0.020 秒，物理子步长 0.005 秒，每个控制周期包含 4 个子步。零输入执行 10 个控制周期后，观测和奖励均为有限值。此验收覆盖抓取场景的模型加载与接触场景步进。
+
 ### 4.2 机械臂 7-DOF 运动学与关节参数配置
 代码位置：[`models/arm4/arm4.xml#L6`](models/arm4/arm4.xml#L6) 与 [`ttt/trajectory_controller.py#L35`](ttt/trajectory_controller.py#L35)
 
@@ -357,6 +369,70 @@ $$
 仿真采用 $M(q)\ddot q+C(q,\dot q)\dot q+g(q)=\tau_{\rm servo}+\tau_{\rm passive}$，目标位置伺服为 $\tau_{\rm servo}=K_p(q_{\rm cmd}-q)-K_v\dot q$。步长 2 ms，`implicitfast` 对选定速度项做隐式线性化。J8 基准行程为 $\pm15^\circ$，仿真扭矩上限为 $2~\mathrm{N\,m}$，$K_p=2~\mathrm{N\,m/rad}$、$K_v=0.12~\mathrm{N\,m\,s/rad}$。增大刚度可减小位置误差并提高振荡风险，增大阻尼可减少超调并减慢响应。行程以仿真起始范围设定，实机应以机械止挡测量值校准。[models/arm4/arm4_final_gripper.xml#L129](models/arm4/arm4_final_gripper.xml#L129) [models/arm4/arm4_final_gripper.xml#L142](models/arm4/arm4_final_gripper.xml#L142)
 
 MuJoCo 3.4.0 已载入两种场景，各完成 2000 步正弦驱动及逐轴 0.1 rad 轴心、轴向与显示标记检查。模型资产遵循 Git 现行本地资产忽略规则。
+
+### PPO 点位到达诊断与消融
+
+双击 [ttt/PPO/train_ppo.bat#L8](ttt/PPO/train_ppo.bat#L8) 可选择训练模式。选项 1 沿用标准训练并尝试续训，选项 2 从零训练局部 30–50 mm 目标的负距离基线，结束后对每个固定目标集评估 50 回合。重复选择选项 2 会从头训练，并使用同一默认种子的输出目录。
+
+调整前最新日志的 184 个回合均处于阶段 2，终点误差中位数 119.53 mm，滚动成功率最高 5%。这些是训练采样统计。固定种子的独立评估可区分策略表现与训练时的探索噪声。
+
+令 $d=\|g-x\|_2$。目标条件策略观测目标及相对误差，动作经环境限幅后生成关节参考增量 $\Delta q_{\rm ref}=0.05\operatorname{clip}(a,-1,1)$，局部有 $\Delta x\simeq J(q)\Delta q$。局部组以标称末端为中心，在下半空间采样 30–50 mm 偏移。阶段 2 固定使用前方 ±60°、径向 200–400 mm、高度 400–800 mm 的分布。该分布尚未通过 IK 和相同伺服筛选可达性。[ttt/PPO/arm_env.py#L245](ttt/PPO/arm_env.py#L245)
+
+原奖励包含连续距离项
+$$
+-1.5d+3e^{-d^2/(2\cdot0.08^2)}+6e^{-d^2/(2\cdot0.035^2)}
+$$
+以及逐步阶梯奖、动作与制动惩罚和终止奖。正的逐步奖励和提前终止可能产生边界外驻留收益。基线组使用 $r=-d/0.10$，保留相同终止和截断规则。训练成功率按真正终止统计，默认课程使用 20 回合窗口，仅在成功率超过 60% 或 75% 时晋级。固定分布的实验禁止晋级。[ttt/PPO/arm_env.py#L74](ttt/PPO/arm_env.py#L74) · [ttt/PPO/arm_env.py#L407](ttt/PPO/arm_env.py#L407) · [ttt/PPO/train.py#L441](ttt/PPO/train.py#L441)
+
+令 $b_t$ 表示回合边界。外部超时时 $U_t=V(s_{t+1}^{\mathrm{final}})$，其余转移 $U_t=0$。优势与价值目标按下式计算：
+$$
+\delta_t=r_t+\gamma[(1-b_t)V(s_{t+1})+U_t]-V(s_t),\qquad
+\hat A_t=\delta_t+\gamma\lambda(1-b_t)\hat A_{t+1},\qquad
+\hat R_t=V(s_t)+\hat A_t.
+$$
+真实终止无 bootstrap，外部超时使用重置前末状态的价值且切断跨回合递推。PPO 的概率比 $\exp(\log\pi_\theta(a_t|s_t)-\log\pi_{\mathrm{old}}(a_t|s_t))$ 针对同一个原始高斯样本，物理动作由环境限幅。[ttt/PPO/ppo_agent.py#L132](ttt/PPO/ppo_agent.py#L132) · [ttt/PPO/ppo_agent.py#L208](ttt/PPO/ppo_agent.py#L208) · [ttt/PPO/train.py#L412](ttt/PPO/train.py#L412)
+
+四组实验采用两档采样与两种奖励的全组合，并按采样、奖励及种子隔离日志和检查点。各组用相同种子集合与训练预算，从头训练。评估用确定性动作和相同的局部、阶段 2 目标集，输出按初始距离分桶的成功率、最小和终点误差中位数、终点误差 P90。[ttt/PPO/train.py#L169](ttt/PPO/train.py#L169) · [ttt/PPO/train.py#L591](ttt/PPO/train.py#L591)
+
+参考 [FetchReach](https://robotics.farama.org/envs/fetch/reach/)、[多目标机器人基准](https://arxiv.org/abs/1802.09464)、[HER](https://arxiv.org/abs/1707.01495) 与 [CleanRL](https://github.com/vwxyzjn/cleanrl/blob/master/cleanrl/ppo_continuous_action.py)。
+
+#### PPO 看板损失的解释
+
+价值损失为 $L_V=\tfrac12\operatorname{mean}[(V_\theta(s_t)-\hat R_t)^2]$，其中 $\hat R_t=V_{old}(s_t)+\hat A_t^{GAE}$。价值头预测折扣回报，故 $\sqrt{2L_V}$ 对应回报单位下的均方根误差。奖励尺度、课程切换与采样策略都会改变拟合目标。不同奖励配置的原始价值损失不能直接比较。[ttt/PPO/ppo_agent.py#L440](ttt/PPO/ppo_agent.py#L440)
+
+设 $\rho_t=\exp(\log\pi_\theta(a_t|s_t)-\log\pi_{old}(a_t|s_t))$，$\tilde A_t$ 为本轮归一化优势，则 $L_\pi=-\operatorname{mean}[\min(\rho_t\tilde A_t,\operatorname{clip}(\rho_t,1-\epsilon,1+\epsilon)\tilde A_t)]$。更新前 $\rho_t\approx1$ 且整批 $\tilde A_t$ 均值近零，策略损失自然接近零。小幅负值可反映当批代理目标改善。跨轮次数据变化，策略损失的绝对大小无法衡量任务水平。总损失为 $L_\pi+c_vL_V-c_eH$，看板分别记录各小批次及各更新轮次分项的均值。[ttt/PPO/ppo_agent.py#L414](ttt/PPO/ppo_agent.py#L414) · [ttt/PPO/ppo_agent.py#L432](ttt/PPO/ppo_agent.py#L432)
+
+损失用于定位优化问题，任务表现按固定目标的驻留成功率、最小误差、终点误差和 P90 衡量。策略损失接近零且任务长期停滞时，可进一步测 KL、裁剪比例和学习率。价值损失持续升高时，按相同奖励和课程条件对照回报尺度及解释方差 $1-\operatorname{Var}(\hat R-V)/\operatorname{Var}(\hat R)$，回报方差近零时该指标不稳定。
+
+##### 折扣回报、价值监督与 GAE
+
+状态 $s_t$ 在动作前观测，策略采样 $a_t$，仿真返回奖励 $r_t$ 和下一状态。自然终止前的实际折扣回报为 $G_t=\sum_{k=0}^{T-t-1}\gamma^k r_{t+k}$。奖励来自每个状态转移，未来动作由策略闭环采样。Critic 给出标量 $V^\pi(s_t)=\mathbb E_\pi[G_t\mid s_t]$，期望包含当前动作和后续动作。条件于当前选定动作的值是 $Q^\pi(s_t,a_t)=\mathbb E_\pi[G_t\mid s_t,a_t]$。优势 $A^\pi=Q^\pi-V^\pi$ 比较该动作与当前策略在同一状态的平均表现。项目在一份 rollout 中以旧 Critic 和实际奖励估计优势，使用 $V_{old}(s_t)+\hat A_t$ 作固定回归目标，用 $L_V=\tfrac12\operatorname{mean}[(V_\theta-\hat R)^2]$ 拟合。系数 $1/2$ 不改变损失的最优点，抵消平方求导的系数 2。[ttt/PPO/ppo_agent.py#L122](ttt/PPO/ppo_agent.py#L122) · [ttt/PPO/ppo_agent.py#L441](ttt/PPO/ppo_agent.py#L441)
+
+GAE（广义优势估计）用 $(\gamma\lambda)^k$ 加权累计同一回合的 TD 残差。$\lambda=0$ 只用一步残差，通常方差较小而更依赖价值网络；$\lambda=1$ 使用完整片段的残差，相邻价值项抵消，未真实终止时仍保留片段边界的价值估计。真实成功终止后的价值为零，外部超时使用重置前末状态估计且不串到下一回合。Actor 使用归一化后的优势，正值倾向于提高当时样本动作的概率，负值倾向于压低，PPO 裁剪限制更新收益。[ttt/PPO/ppo_agent.py#L208](ttt/PPO/ppo_agent.py#L208) · [ttt/PPO/ppo_agent.py#L415](ttt/PPO/ppo_agent.py#L415)
+
+#### 冻结 PPO 策略的终点距离分布
+
+对局部负距离组默认种子的最新检查点，在 CPU 无头 arm4 环境中使用确定性动作，按种子 30000–30199 分别评估 200 个局部目标和 200 个阶段 2 目标。每个回合在成功终止或到达 200 步上限时取末端距离。局部组驻留成功率 100%，均值 10.01 mm，样本标准差 2.94 mm，中位数 11.29 mm，P90 12.77 mm，偏度 −0.87，Shapiro–Wilk $W=0.8867$，$p=3.86\times10^{-11}$。阶段 2 组驻留成功率 0%，均值 158.47 mm，样本标准差 58.62 mm，中位数 158.46 mm，P90 234.72 mm，偏度 0.43，$W=0.9821$，$p=0.0121$。两个采样分布分别在 5% 水平拒绝正态假设，结果针对本次冻结权重与重置分布。[ttt/PPO/train.py#L169](ttt/PPO/train.py#L169)
+
+距离 $d=\|e\|_2$，其中 $e=g-x$。即使误差向量服从零均值各向同性高斯 $e\sim\mathcal N(0,\sigma^2 I_3)$，也有 $d/\sigma\sim\chi_3$，而 $d^2/\sigma^2\sim\chi^2_3$。PPO 的探索高斯属于关节动作采样分布。确定性评估走 Actor 均值，再经闭环非线性动力学及成功或超时停止规则得到距离。局部组按 15 mm 驻留条件提前停止，终点距离的统计会受停止规则影响。如需测稳态误差，应另用统一时刻或固定驻留窗口，并区分目标分布。[ttt/PPO/ppo_agent.py#L147](ttt/PPO/ppo_agent.py#L147) · [ttt/PPO/arm_env.py#L384](ttt/PPO/arm_env.py#L384)
+
+##### 单一固定目标的重复性
+
+沿用局部负距离组最新检查点，同一目标坐标 $g=(-0.390252,-39.700174,909.260220)$ mm（世界坐标），每回合使用同一初始姿态、重置种子 30000 和确定性动作。200 次均在第 84 步成功终止，初始距离 38.405828 mm，最小与终点距离均为 10.427087 mm。终点距离仅有一个观测值，极差和样本标准差均为零。该结果在数值上表现为单点退化分布，常规正态性检验没有可辨识的方差。[ttt/PPO/arm_env.py#L315](ttt/PPO/arm_env.py#L315) · [ttt/PPO/ppo_agent.py#L147](ttt/PPO/ppo_agent.py#L147)
+
+##### 训练首个目标的重复性
+
+从局部负距离组 144290 步检查点读取训练种子 0，按训练入口首次重置逻辑重建首个训练目标，世界坐标为 $(11.726928,-35.017288,915.829176)$ mm，初始距离 30.745599 mm。冻结网络并以确定性动作在相同初始姿态上重复 200 次，全部于第 63 步成功，终点距离始终为 11.929050 mm，标准差为零，呈单点分布。[ttt/PPO/train.py#L389](ttt/PPO/train.py#L389) · [ttt/PPO/ppo_agent.py#L147](ttt/PPO/ppo_agent.py#L147)
+
+##### 训练首点与训练式动作采样
+
+保持 144290 步权重、训练首点、初始姿态和终止规则固定，使用训练路径从高斯策略逐步采样动作，由环境执行限幅。PyTorch 动作随机流以 30000 初始化一次，各回合继续使用该随机流。200 条实际仿真距离存于 [逐回合数据](ttt/PPO/logs/local_distance_seed0/fixed_training_goal_distances_step144290.csv)。196 次成功，4 次超时。全部终点距离均值 9.716 mm，样本标准差 6.406 mm，范围 1.505–51.713 mm，Shapiro–Wilk $W=0.5452$，$p=1.46\times10^{-22}$；成功样本均值 8.909 mm，样本标准差 2.988 mm，$W=0.9703$，$p=0.000363$。两者均拒绝正态。4 个超时距离为 43.076–51.713 mm，构成右侧长尾。成功组距离受 15 mm 停止条件约束。与冻结均值动作测试的零方差不同，本测试的随机性来自动作采样及其对闭环轨迹和停止时刻的影响。[ttt/PPO/ppo_agent.py#L132](ttt/PPO/ppo_agent.py#L132) · [ttt/PPO/train.py#L408](ttt/PPO/train.py#L408) · [ttt/PPO/arm_env.py#L384](ttt/PPO/arm_env.py#L384)
+
+##### 终点距离区间概率图
+
+[ttt/PPO/plot_distance_distribution.py#L50](ttt/PPO/plot_distance_distribution.py#L50) 读取 PPO 固定训练点评估 CSV 的 `final_mm`。默认组宽 $h=0.1\,\mathrm{mm}$，分组为 $[ih,(i+1)h)$。实测百分比为 $100n_i/N$，其中 $n_i=\sum_{j=1}^{N}\mathbf{1}\{ih\le d_j<(i+1)h\}$，$d_j$ 为第 $j$ 回合的末端距离。200 回合中每个样本贡献 0.5 个百分点。正态对照采用最大似然参数 $\hat\mu=N^{-1}\sum_j d_j$ 和 $\hat\sigma^2=N^{-1}\sum_j(d_j-\hat\mu)^2$。拟合线在各组中点连接区间概率 $100[F((i+1)h)-F(ih)]$，$F$ 为拟合正态累积分布函数。正态模型在绘图区间之外也可能有概率质量。PNG 对照实测柱与拟合线，CSV 保留全部区间的边界、计数及两种百分比。脚本默认读取最新固定点评估 CSV，PNG 与配套概率表默认输出到 `ttt/PPO/结果测试分析`，首次运行自动创建该目录。
+
+[ttt/PPO/plot_distance_distribution.py#L94](ttt/PPO/plot_distance_distribution.py#L94) 支持指定其他 CSV、通过 `--column` 选择距离列、通过 `--input-unit` 指定原始单位（um、mm、cm、m），并通过 `--bin-width-mm` 设置换算为毫米后的组宽。图和分组表始终使用毫米。
 
 ## 5. 零力示教与全重力补偿控制 (Zero-G Compliance)
 代码位置：[`ttt/dynamics_simulator.py#L347`](ttt/dynamics_simulator.py#L347)
@@ -541,6 +617,22 @@ Windows 统一入口提供 PSO 交互仿真、PPO 已训练策略仿真和 Track
 带夹爪版使用刚性安装于第七连杆的 `gripper_reference` 站点作为末端位置，$p_{TCP}=p_7+R_7r_{TCP}$。参考点随臂轴运动，夹爪轴自身转动时参考点在第七连杆坐标系中保持固定。PSO 在七维臂轴空间求解，并在轨迹中保持夹爪指令。PPO 维持七维动作和 31/36 维观测，夹爪固定位于模型初始参考角，位姿观测沿用第七连杆姿态。夹爪版 PPO 任务为工具点到达，夹持任务需要独立的观测、动作与奖励定义。[models/arm4/arm4_final_gripper.xml:113](models/arm4/arm4_final_gripper.xml#L113) [ttt/dynamics_simulator.py:99](ttt/dynamics_simulator.py#L99) [ttt/interaction_panel.py:487](ttt/interaction_panel.py#L487) [ttt/PPO/arm_env.py:354](ttt/PPO/arm_env.py#L354)
 
 PPO 训练和推断按变体查找权重。原版沿用既有目录，两个最终版使用各自的检查点和日志子目录。夹爪几何与载荷会改变动力学响应及工具点位，正式评估应使用对应变体训练的权重。USART 插件的批量命令和反馈仍使用固件的七轴格式。[ttt/PPO/train.py:510](ttt/PPO/train.py#L510) [ttt/PPO/test.py:320](ttt/PPO/test.py#L320)
+
+#### 4.7.7 PPO 固定目标池与回合随机化
+
+固定目标池保留历史局部训练首点，并在 arm4 初始末端邻域布置四个不同方向的目标。坐标为 MuJoCo 世界坐标，表中单位为毫米。[ttt/PPO/arm_env.py:63](ttt/PPO/arm_env.py#L63)
+
+| 点号 | X | Y | Z |
+|---|---:|---:|---:|
+| 1 | 11.726928 | −35.017288 | 915.829176 |
+| 2 | 55 | −29 | 900 |
+| 3 | −43 | −29 | 900 |
+| 4 | 6 | 20 | 900 |
+| 5 | 6 | −78 | 900 |
+
+批处理先选目标点数，再选训练模式。点数参数默认为 0，沿用所选模式的目标采样。选 $N\in\{1,\ldots,5\}$ 时启用前 $N$ 个点。回合 $k$ 重置时按 $I_k\sim\mathrm{Uniform}\{1,\ldots,N\}$ 独立有放回抽样，回合内 $p^*_t=g_{I_k}$ 恒定。相邻回合允许重复。训练种子决定新训练的抽样序列。固定点模式停用采样课程晋级，日志和检查点按点数、奖励及种子隔离。距离奖励模式的训后评估继续使用局部及阶段二目标集。[ttt/PPO/train_ppo.bat:8](ttt/PPO/train_ppo.bat#L8) [ttt/PPO/train.py:286](ttt/PPO/train.py#L286) [ttt/PPO/train.py:601](ttt/PPO/train.py#L601) [ttt/PPO/arm_env.py:261](ttt/PPO/arm_env.py#L261) [ttt/PPO/arm_env.py:342](ttt/PPO/arm_env.py#L342)
+
+条件策略在观测中接收 $p^*$ 和误差向量 $p^*-f(q)$，距离 $d=\lVert p^*-f(q)\rVert_2$ 继续用于奖励与终止判据。固定池训练直接优化目标混合下的期望回报 $J_N(\theta)=N^{-1}\sum_{i=1}^{N}\mathbb{E}_{\pi_\theta}[\sum_{t=0}^{T-1}\gamma^t r_t\mid p^*=g_i]$。同一共享策略通过 PPO-Clip 更新，动作仍由位置伺服器跟踪，关节动力学与积分沿用本章配置。增加 $N$ 会扩大目标覆盖，并使同样回合数下每个目标的期望访问次数降为 $K/N$。选择 $N=1$ 可集中训练或诊断单点。[ttt/PPO/arm_env.py:290](ttt/PPO/arm_env.py#L290) [ttt/PPO/train.py:526](ttt/PPO/train.py#L526)
 
 ### 4.8 最大熵离线强化学习连续控制架构：SAC 智能体 (Soft Actor-Critic)
 架构设计全案文档：[	tt/SAC/README.md#L1](ttt/SAC/README.md#L1)；底层动力学执行器：[models/arm4/arm4.xml#L59](models/arm4/arm4.xml#L59)；场景目标小球：[models/arm4/scene.xml#L18](models/arm4/scene.xml#L18)；独立环境封装：[	tt/SAC/arm_env.py#L31](ttt/SAC/arm_env.py#L31)；SAC 核心算法引擎：[	tt/SAC/sac_agent.py#L31](ttt/SAC/sac_agent.py#L31)；持续训练主引擎：[	tt/SAC/train.py#L46](ttt/SAC/train.py#L33)；3D 交互推断程序：[	tt/SAC/test.py#L29](ttt/SAC/test.py#L34)；模型轻量化导出：[	tt/SAC/export_onnx.py#L35](ttt/SAC/export_onnx.py#L36)

@@ -10,6 +10,9 @@ PPO 强化学习训练主引擎 (支持断点续训/持续参数优化 + 实时�
      - 通道 A: 实时动态多曲线看板 (Matplotlib Live Dashboard)
      - 通道 B: MuJoCo 3D 物理渲染视窗 (--render 模式)
   5. 最优模型自动导出为标准 ONNX 格式 (checkpoints/actor.onnx)
+数据流：回合重置并采样目标 -> MuJoCo 交互 -> RolloutBuffer -> PPO 更新 -> 检查点
+LiveTrainingVisualizer：展示回合回报、距离、成功率和策略损失。
+fixed_goal_count | 默认 0 | 范围 0–5 | --fixed-goal-count | 控制固定目标池大小
 """
 
 import os
@@ -36,7 +39,7 @@ if CURRENT_DIR not in sys.path:
 if TTT_DIR not in sys.path:
     sys.path.insert(0, TTT_DIR)
 
-from arm_env import ArmEnv, DEFAULT_DELTA_COEF
+from arm_env import ArmEnv, DEFAULT_DELTA_COEF, FIXED_TRAINING_GOALS
 from arm4_models import VARIANTS, ppo_artifact_dir
 from ppo_agent import PPOAgent, RolloutBuffer
 
@@ -165,6 +168,51 @@ class LiveTrainingVisualizer:
             pass
 
 
+@torch.no_grad()
+def evaluate_fixed_goals(agent, args, writer, global_step):
+    """用相同的种子和确定性策略评估各组训练结果。"""
+    for sampling in ("local", "stage2"):
+        env = ArmEnv(
+            pose_mode=args.pose_mode, max_episode_steps=args.max_episode_steps,
+            delta_q_max=args.delta_q_max, model_name=args.arm4_variant,
+            target_sampling=sampling, reward_mode="distance",
+        )
+        outcomes = []
+        try:
+            for index in range(args.eval_episodes):
+                obs, info = env.reset(seed=10_000 + index)
+                initial_mm = info["dist_mm"]
+                terminated = truncated = False
+                while not (terminated or truncated):
+                    state = torch.as_tensor(obs, dtype=torch.float32, device=agent.device)
+                    action = agent.network.act_deterministic(state.unsqueeze(0))[0].cpu().numpy()
+                    obs, _, terminated, truncated, info = env.step(action)
+                outcomes.append((initial_mm, info["min_dist_mm"], info["dist_mm"], terminated))
+        finally:
+            env.close()
+
+        results = np.asarray(outcomes)
+        buckets = {"all": results, "under_100mm": results[results[:, 0] < 100],
+                   "100_to_300mm": results[(results[:, 0] >= 100) & (results[:, 0] < 300)],
+                   "300mm_and_over": results[results[:, 0] >= 300]}
+        for label, rows in buckets.items():
+            if len(rows) == 0:
+                continue
+            metrics = {
+                "Episodes": len(rows),
+                "SuccessRate_pct": 100 * rows[:, 3].mean(),
+                "MinDistance_median_mm": np.median(rows[:, 1]),
+                "FinalDistance_median_mm": np.median(rows[:, 2]),
+                "FinalDistance_P90_mm": np.percentile(rows[:, 2], 90),
+            }
+            print(f"[Eval/{sampling}/{label}] " + " | ".join(
+                f"{name}={value:.2f}" for name, value in metrics.items()
+            ))
+            if writer:
+                for name, value in metrics.items():
+                    writer.add_scalar(f"Eval/{sampling}/{label}/{name}", value, global_step)
+
+
 def train(args):
     print("=" * 78)
     print("         MuJoCo 7-DOF 机械臂 PPO 强化学习训练引擎 (智能逆运动学与控制)         ")
@@ -193,6 +241,8 @@ def train(args):
     print("=" * 75 + "\n")
 
     # 1. 实例化强化学习环境
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
     env = ArmEnv(
         pose_mode=args.pose_mode,
         render_mode="human" if args.render else "none",
@@ -201,6 +251,9 @@ def train(args):
         delta_q_max=args.delta_q_max,
         delta_coef=args.delta_coef,
         model_name=args.arm4_variant,
+        target_sampling=args.target_sampling,
+        reward_mode=args.reward_mode,
+        fixed_goal_count=args.fixed_goal_count,
     )
 
     state_dim = env.observation_space.shape[0]
@@ -230,6 +283,11 @@ def train(args):
     # 3. 日志与权重目录
     log_dir = ppo_artifact_dir(CURRENT_DIR, "logs", args.arm4_variant)
     checkpoint_dir = ppo_artifact_dir(CURRENT_DIR, "checkpoints", args.arm4_variant)
+    if args.fixed_goal_count or args.target_sampling != "curriculum" or args.reward_mode != "shaped":
+        sampling_name = f"fixed{args.fixed_goal_count}" if args.fixed_goal_count else args.target_sampling
+        run_name = f"{sampling_name}_{args.reward_mode}_seed{args.seed}"
+        log_dir = os.path.join(log_dir, run_name)
+        checkpoint_dir = os.path.join(checkpoint_dir, run_name)
     os.makedirs(log_dir, exist_ok=True)
     os.makedirs(checkpoint_dir, exist_ok=True)
 
@@ -272,10 +330,11 @@ def train(args):
             recent_dist_mm.extend(extra_meta["recent_dist_mm"])
         if "recent_rewards" in extra_meta and extra_meta["recent_rewards"]:
             recent_rewards.extend(extra_meta["recent_rewards"])
-        if "recent_successes" in extra_meta and extra_meta["recent_successes"]:
+        if extra_meta.get("success_metric") == "terminated" and extra_meta.get("recent_successes"):
             recent_successes.extend(extra_meta["recent_successes"])
 
-        env.set_curriculum_stage(curriculum_stage)
+        if not args.fixed_goal_count and args.target_sampling == "curriculum":
+            env.set_curriculum_stage(curriculum_stage)
         print(f"| -> 历史累计交互: {global_step:8d} 步 | 历史累计回合: {episode_num:6d} 回合                    |")
         print(f"| -> 恢复课程难度: 阶段 {curriculum_stage}     | 历史最优误差: {best_avg_dist_mm:8.2f} mm                |")
         print("| -> 优化器动量与方差已 100% 恢复，将在已有参数基础上平滑持续优化！       |")
@@ -308,6 +367,11 @@ def train(args):
             "recent_rewards": list(recent_rewards),
             "recent_successes": list(recent_successes),
             "pose_mode": args.pose_mode,
+            "success_metric": "terminated",
+            "target_sampling": args.target_sampling,
+            "fixed_goal_count": args.fixed_goal_count,
+            "reward_mode": args.reward_mode,
+            "seed": args.seed,
             "timestamp": time.time(),
             "delta_coef": env.delta_coef,
             "arm4_variant": args.arm4_variant,
@@ -328,7 +392,7 @@ def train(args):
 
     print(f" [本次推进规划] : 本轮新增训练 {target_session_steps} 步 (全局步数目标: {global_step} -> {target_global_step})\n")
 
-    obs, info = env.reset()
+    obs, info = env.reset(seed=args.seed)
     ep_reward = 0.0
     ep_reward_terms = {}
     ep_steps = 0
@@ -351,7 +415,12 @@ def train(args):
                 next_obs, reward, terminated, truncated, step_info = env.step(action)
                 done = terminated or truncated
 
-                buffer.add(obs, action, reward, done, value, log_prob)
+                timeout_value = 0.0
+                if truncated and not terminated:
+                    with torch.no_grad():
+                        final_obs = torch.as_tensor(next_obs, dtype=torch.float32, device=agent.device)
+                        timeout_value = agent.network.get_value(final_obs.unsqueeze(0)).item()
+                buffer.add(obs, action, reward, done, value, log_prob, timeout_value=timeout_value)
 
                 obs = next_obs
                 ep_reward += reward
@@ -363,7 +432,7 @@ def train(args):
                     episode_num += 1
                     final_dist_mm = step_info.get("dist_mm", step_info["distance"] * 1000.0)
                     min_dist_mm = step_info.get("min_dist_mm", final_dist_mm)
-                    is_succ = bool(step_info.get("is_success", False))
+                    is_succ = bool(terminated)
 
                     recent_successes.append(1.0 if is_succ else 0.0)
                     recent_rewards.append(ep_reward)
@@ -373,8 +442,13 @@ def train(args):
                     avg_rew = float(np.mean(recent_rewards))
                     avg_dist = float(np.mean(recent_dist_mm))
 
-                    # 动态课程学习自适应升级 (达标率达标 或 平均定位误差突破)
-                    if (succ_rate > 60.0 or (avg_dist < 40.0 and episode_num >= 30)) and env.curriculum_stage == 1:
+                    # 固定分布实验锁定阶段，课程模式仅根据驻留成功率升级。
+                    stage = env.curriculum_stage
+                    can_advance = (
+                        not args.fixed_goal_count and args.target_sampling == "curriculum"
+                        and len(recent_successes) == 20
+                    )
+                    if can_advance and succ_rate > 60.0 and stage == 1:
                         env.set_curriculum_stage(2)
                         best_avg_dist_mm = float("inf")
                         recent_dist_mm.clear()
@@ -384,7 +458,7 @@ def train(args):
                         if hasattr(agent, "reset_scheduler"):
                             agent.reset_scheduler(initial_lr=args.lr)
                         print(f"\n[课程学习晋级] -> 突破阶段 1 局域空间 (平均误差 {avg_dist:.1f}mm)，晋级阶段 2 (前向半球灵巧域)！已自动重置历史最优基准并满血恢复学习率 lr={args.lr:.2e}")
-                    elif (succ_rate > 75.0 or (avg_dist < 30.0 and episode_num >= 80)) and env.curriculum_stage == 2:
+                    elif can_advance and succ_rate > 75.0 and stage == 2:
                         env.set_curriculum_stage(3)
                         best_avg_dist_mm = float("inf")
                         recent_dist_mm.clear()
@@ -401,7 +475,7 @@ def train(args):
                         f"Ep {episode_num:5d} | Step {global_step:7d} (+{steps_this_session}/{target_session_steps}) | "
                         f"Rew: {ep_reward:7.1f} (Avg: {avg_rew:7.1f}) | "
                         f"Dist: {final_dist_mm:5.1f}mm (Min: {min_dist_mm:5.1f}mm | Avg: {avg_dist:5.1f}mm) | "
-                        f"Succ: {succ_rate:5.1f}% | Stage {env.curriculum_stage} | "
+                        f"Succ: {succ_rate:5.1f}% | Stage {stage} | "
                         f"[{status_str}] | {fps} FPS"
                     )
 
@@ -410,8 +484,9 @@ def train(args):
                         for name, total in ep_reward_terms.items():
                             writer.add_scalar(f"RewardTerms/{name}", total / ep_steps, global_step)
                         writer.add_scalar("Rollout/Final_Distance_mm", final_dist_mm, global_step)
+                        writer.add_scalar("Rollout/Min_Distance_mm", min_dist_mm, global_step)
                         writer.add_scalar("Rollout/Success_Rate", succ_rate, global_step)
-                        writer.add_scalar("Rollout/Curriculum_Stage", env.curriculum_stage, global_step)
+                        writer.add_scalar("Rollout/Curriculum_Stage", stage, global_step)
 
                     if visualizer:
                         visualizer.update_episode(episode_num, ep_reward, final_dist_mm, succ_rate)
@@ -443,7 +518,6 @@ def train(args):
                 next_val = float(agent.network.get_value(obs_t).item())
             buffer.compute_returns_and_advantages(
                 next_value=next_val,
-                next_done=False,
                 gamma=args.gamma,
                 gae_lambda=args.gae_lambda,
             )
@@ -484,6 +558,8 @@ def train(args):
     print(f"\n[训练状态已保存] 当前参数与优化器动量已完整持久化至: {final_path}")
     print(f" -> 下次训练将自动从 Step {global_step} / Ep {episode_num} 处无缝加载并继续优化！")
 
+    if args.eval_episodes and steps_this_session >= target_session_steps:
+        evaluate_fixed_goals(agent, args, writer, global_step)
     if writer:
         writer.close()
     env.close()
@@ -521,7 +597,15 @@ def main():
     parser.add_argument("--device", type=str, default="cuda", choices=["cuda", "cpu", "auto"], help="训练计算设备 (默认 cuda，优先使用 RTX 3060 独显)")
     parser.add_argument("--no_adaptive_lr", dest="adaptive_lr", action="store_false", default=True, help="关闭自适应学习率退火 (默认开启)")
 
+    parser.add_argument("--target-sampling", choices=("curriculum", "local", "stage2"), default="curriculum")
+    parser.add_argument("--fixed-goal-count", type=int, choices=range(len(FIXED_TRAINING_GOALS) + 1),
+                        default=0, help="0: use target-sampling; 1–5: uniformly sample from the first N fixed goals")
+    parser.add_argument("--reward-mode", choices=("shaped", "distance"), default="shaped")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--eval-episodes", type=int, default=0, help="训练后每个固定目标集的评估回合数")
     args = parser.parse_args()
+    if args.eval_episodes < 0:
+        parser.error("--eval-episodes must be nonnegative")
     train(args)
 
 

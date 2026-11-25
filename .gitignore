@@ -12,6 +12,9 @@
 !/ttt/*.bat
 !/ttt/*.md
 !/ttt/PPO/
+!/ttt/PSO/
+/ttt/PSO/*
+!/ttt/PSO/plot_distance_distribution.py
 !/ttt/SAC/
 !/ttt/tracker/
 /ttt/tracker/*

@@ -1,4 +1,4 @@
-﻿# MuJoCo 7-DOF 机械臂 SAC 连续动作深度强化学习系统 (Soft Actor-Critic)
+# MuJoCo 7-DOF 机械臂 SAC 连续动作深度强化学习系统 (Soft Actor-Critic)
 
 本项目为完全独立于 PPO 的离线策略最大熵连续强化学习（Maximum Entropy Deep Reinforcement Learning）控制系统。基于 **Haarnoja et al. (ICML 2018)** 经典论文《*Soft Actor-Critic: Off-Policy Maximum Entropy Deep Reinforcement Learning with a Stochastic Actor*》与伯克利机器人连续控制规范（参考 `rail-berkeley/softlearning` 与 `pranz24/pytorch-soft-actor-critic`）进行自主移植适配。
 
@@ -166,15 +166,15 @@ $$R_{\text{total}} = r_{\text{dist}} + r_{\text{terminal\_well}} + r_{\text{brak
 
 ## 4. 超参数全局速查表与工程调优指南
 
-| 参数变量名 | 默认值 | 推荐微调区间 | 所在代码位置 | 调大物理响应 | 调小物理响应 |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `actor_lr` | `3e-4` | `1e-4 ~ 5e-4` | [`ttt/SAC/sac_agent.py#L118`](ttt/SAC/sac_agent.py#L118) | 策略更新激烈，可能在最优解附近震荡 | 策略收敛缓慢，易受局部极小值束缚 |
-| `critic_lr` | `3e-4` | `1e-4 ~ 1e-3` | [`ttt/SAC/sac_agent.py#L118`](ttt/SAC/sac_agent.py#L118) | 价值估计响应快，但容易引起目标值飘忽 | 价值估计滞后，拖慢策略收敛进度 |
-| `buffer_size` | `200,000` | `100k ~ 1000k`| [`ttt/SAC/sac_agent.py#L21`](ttt/SAC/sac_agent.py#L21) | 显存占用提升，样本多样性高，泛化更优 | 显存压力小，但易产生近因过拟合偏差 |
-| `batch_size` | `256` | `128 ~ 512` | [`ttt/SAC/train.py#L152`](ttt/SAC/train.py#L152) | 梯度估计方差降低，RTX 3060 并行吞吐更高 | 计算耗时降低，但单步反向传播梯度噪声增大 |
-| `tau` ($\tau$) | `0.005` | `0.001 ~ 0.02`| [`ttt/SAC/sac_agent.py#L118`](ttt/SAC/sac_agent.py#L118) | 目标网络追踪快，但容易引起贝尔曼不稳定 | 目标网络极稳定，但训练初期收敛滞后 |
-| `init_alpha` | `0.20` | `0.05 ~ 0.50` | [`ttt/SAC/sac_agent.py#L118`](ttt/SAC/sac_agent.py#L118) | 初期动作高斯分布方差大，探索能力极强 | 初期偏向贪心利用，易陷入奇异构型死区 |
-| `delta_q_max` | `0.05 rad` | `0.03 ~ 0.08` | [`ttt/SAC/arm_env.py#L58`](ttt/SAC/arm_env.py#L58) | 机械臂瞬态动作响应更快，但易引起高频超调 | 轨迹极其平顺，但远距离到达需要更多步数 |
+| 参数变量名          | 默认值        | 推荐微调区间         | 所在代码位置                                                   | 调大物理响应                   | 调小物理响应               |
+| :------------- | :--------- | :------------- | :------------------------------------------------------- | :----------------------- | :------------------- |
+| `actor_lr`     | `3e-4`     | `1e-4 ~ 5e-4`  | [`ttt/SAC/sac_agent.py#L118`](ttt/SAC/sac_agent.py#L118) | 策略更新激烈，可能在最优解附近震荡        | 策略收敛缓慢，易受局部极小值束缚     |
+| `critic_lr`    | `3e-4`     | `1e-4 ~ 1e-3`  | [`ttt/SAC/sac_agent.py#L118`](ttt/SAC/sac_agent.py#L118) | 价值估计响应快，但容易引起目标值飘忽       | 价值估计滞后，拖慢策略收敛进度      |
+| `buffer_size`  | `200,000`  | `100k ~ 1000k` | [`ttt/SAC/sac_agent.py#L21`](ttt/SAC/sac_agent.py#L21)   | 显存占用提升，样本多样性高，泛化更优       | 显存压力小，但易产生近因过拟合偏差    |
+| `batch_size`   | `256`      | `128 ~ 512`    | [`ttt/SAC/train.py#L152`](ttt/SAC/train.py#L152)         | 梯度估计方差降低，RTX 3060 并行吞吐更高 | 计算耗时降低，但单步反向传播梯度噪声增大 |
+| `tau` ($\tau$) | `0.005`    | `0.001 ~ 0.02` | [`ttt/SAC/sac_agent.py#L118`](ttt/SAC/sac_agent.py#L118) | 目标网络追踪快，但容易引起贝尔曼不稳定      | 目标网络极稳定，但训练初期收敛滞后    |
+| `init_alpha`   | `0.20`     | `0.05 ~ 0.50`  | [`ttt/SAC/sac_agent.py#L118`](ttt/SAC/sac_agent.py#L118) | 初期动作高斯分布方差大，探索能力极强       | 初期偏向贪心利用，易陷入奇异构型死区   |
+| `delta_q_max`  | `0.05 rad` | `0.03 ~ 0.08`  | [`ttt/SAC/arm_env.py#L58`](ttt/SAC/arm_env.py#L58)       | 机械臂瞬态动作响应更快，但易引起高频超调     | 轨迹极其平顺，但远距离到达需要更多步数  |
 
 ---
 

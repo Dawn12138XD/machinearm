@@ -136,7 +136,7 @@ class ActorCritic(nn.Module):
 
         if action is None:
             action = probs.sample()
-            action = torch.clamp(action, -1.0, 1.0)  # 物理安全限幅
+            # 环境执行时限幅，缓冲区保留原始高斯样本。
 
         log_prob = probs.log_prob(action).sum(axis=-1)
         entropy = probs.entropy().sum(axis=-1)
@@ -162,6 +162,7 @@ class RolloutBuffer:
       * self.states      : [创建] np.ndarray (buffer_size, state_dim), 观测状态序列
       * self.actions     : [创建] np.ndarray (buffer_size, action_dim), 执行动作序列
       * self.rewards     : [创建] np.ndarray (buffer_size,), 单步奖励序列
+      * self.timeout_values : [创建] np.ndarray，外部截断时重置前状态的价值
       * self.dones       : [创建] np.ndarray (buffer_size,), 回合终止/截断标志序列
       * self.values      : [创建] np.ndarray (buffer_size,), Critic 预测状态价值序列
       * self.log_probs   : [创建] np.ndarray (buffer_size,), 动作对数概率序列
@@ -183,13 +184,15 @@ class RolloutBuffer:
         self.actions = np.zeros((self.buffer_size, self.action_dim), dtype=np.float32)
         self.rewards = np.zeros((self.buffer_size,), dtype=np.float32)
         self.dones = np.zeros((self.buffer_size,), dtype=np.float32)
+        self.timeout_values = np.zeros(self.buffer_size, dtype=np.float32)
         self.values = np.zeros((self.buffer_size,), dtype=np.float32)
         self.log_probs = np.zeros((self.buffer_size,), dtype=np.float32)
         self.advantages = np.zeros((self.buffer_size,), dtype=np.float32)
         self.returns = np.zeros((self.buffer_size,), dtype=np.float32)
         self.pos = 0
 
-    def add(self, state: np.ndarray, action: np.ndarray, reward: float, done: bool, value: float, log_prob: float):
+    def add(self, state: np.ndarray, action: np.ndarray, reward: float, done: bool, value: float, log_prob: float,
+            *, timeout_value: float = 0.0):
         """向缓冲区追加一拍转移样本 (s, a, r, d, V, log_p)"""
         if self.pos >= self.buffer_size:
             raise IndexError("RolloutBuffer 溢出，超过预设最大步数 buffer_size")
@@ -197,6 +200,7 @@ class RolloutBuffer:
         self.actions[self.pos] = action
         self.rewards[self.pos] = reward
         self.dones[self.pos] = float(done)
+        self.timeout_values[self.pos] = timeout_value
         self.values[self.pos] = value
         self.log_probs[self.pos] = log_prob
         self.pos += 1
@@ -204,27 +208,22 @@ class RolloutBuffer:
     def compute_returns_and_advantages(
         self,
         next_value: float,
-        next_done: bool,
         gamma: float = 0.99,
         gae_lambda: float = 0.95,
     ):
         """
         反向时序递推广义优势估计 GAE-λ：
-          δ_t = r_t + γ * V(s_{t+1}) * (1 - d_t) - V(s_t)
+          δ_t = r_t + γ * [(1-d_t)V(s_{t+1}) + timeout_value_t] - V(s_t)
           A_t = δ_t + γ * λ * (1 - d_t) * A_{t+1}
           R_t = A_t + V(s_t)
         """
         last_gae_lam = 0.0
         for t in reversed(range(self.pos)):
-            if t == self.pos - 1:
-                next_non_terminal = 1.0 - float(next_done)
-                next_val = next_value
-            else:
-                next_non_terminal = 1.0 - self.dones[t + 1]
-                next_val = self.values[t + 1]
-
-            delta = self.rewards[t] + gamma * next_val * next_non_terminal - self.values[t]
-            last_gae_lam = delta + gamma * gae_lambda * next_non_terminal * last_gae_lam
+            continuation = 1.0 - self.dones[t]
+            next_val = next_value if t == self.pos - 1 else self.values[t + 1]
+            bootstrap = continuation * next_val + self.timeout_values[t]
+            delta = self.rewards[t] + gamma * bootstrap - self.values[t]
+            last_gae_lam = delta + gamma * gae_lambda * continuation * last_gae_lam
             self.advantages[t] = last_gae_lam
 
         self.returns = self.advantages + self.values

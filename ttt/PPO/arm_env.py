@@ -59,6 +59,14 @@ import mujoco
 
 
 DEFAULT_DELTA_COEF = 0.20
+# Fixed training goals in world coordinates (m). Goal 1 is the historical local seed-0 point.
+FIXED_TRAINING_GOALS = (
+    (0.011726928, -0.035017288, 0.915829176),
+    (0.055, -0.029, 0.900),
+    (-0.043, -0.029, 0.900),
+    (0.006, 0.020, 0.900),
+    (0.006, -0.078, 0.900),
+)
 QVEL_SCALE = 2.0
 
 
@@ -156,6 +164,8 @@ class ArmEnv(gym.Env):
       * self.target_pos       : [创建] np.ndarray(3,), 当前任务目标点三维世界坐标
       * self.target_quat      : [创建] np.ndarray(4,), 当前任务期望姿态四元数
       * self.success_streak   : [创建] int, 连续处于达标公差带内的步数累加计数器
+      * self.target_sampling : [创建] str，课程、局部或固定阶段 2 采样
+      * self.reward_mode     : [创建] str，复合奖励或负距离基线
       * self.curriculum_stage : [创建] int, 当前课程学习难度阶段 (1: 局域微调, 2: 半球体素, 3: 全域随机)
       * self.min_dist         : [创建] float, 本回合内末端距离目标球的历史最小欧氏间距 (m)
       * self.viewer           : [创建] mujoco.viewer 句柄, 可视化视窗对象
@@ -173,6 +183,9 @@ class ArmEnv(gym.Env):
         substeps: int = 10,
         delta_q_max: float = 0.05,
         delta_coef: float = DEFAULT_DELTA_COEF,
+        target_sampling: str = "curriculum",
+        reward_mode: str = "shaped",
+        fixed_goal_count: int = 0,
     ):
         super().__init__()
         self.pose_mode = pose_mode
@@ -220,7 +233,12 @@ class ArmEnv(gym.Env):
         self.target_pos = np.copy(self.simulator.DEFAULT_TARGET_POS)
         self.target_quat = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)  # 默认标称姿态四元数
         self.success_streak = 0
-        self.curriculum_stage = 1  # 课程学习阶段: 1, 2, 3
+        self.target_sampling = target_sampling
+        if fixed_goal_count not in range(len(FIXED_TRAINING_GOALS) + 1):
+            raise ValueError("fixed_goal_count must be between 0 and 5")
+        self.fixed_goal_count = fixed_goal_count  # int, enabled prefix of the fixed world-coordinate goals
+        self.reward_mode = reward_mode
+        self.curriculum_stage = 2 if target_sampling == "stage2" else 1  # 课程学习阶段: 1, 2, 3
         self.min_dist = float("inf")
 
         # 6. 3D 渲染器句柄
@@ -240,22 +258,30 @@ class ArmEnv(gym.Env):
         """根据课程学习阶段采样目标位姿点"""
         nominal_ee = np.array([0.006, -0.029, 0.945], dtype=np.float64)
 
-        if self.curriculum_stage == 1:
+        if self.fixed_goal_count:
+            index = self.np_random.integers(self.fixed_goal_count)
+            sampled_pos = np.array(FIXED_TRAINING_GOALS[index], dtype=np.float64)
+        elif self.target_sampling == "local":
+            direction = self.np_random.normal(size=3)
+            direction[2] = -abs(direction[2])
+            radius = self.np_random.uniform(0.03, 0.05)
+            sampled_pos = nominal_ee + radius * direction / np.linalg.norm(direction)
+        elif self.curriculum_stage == 1:
             # 阶段 1：末端初始位姿附近的局部工作空间 (半径 <= 15cm)
-            offset = np.random.uniform(-0.12, 0.12, size=3)
+            offset = self.np_random.uniform(-0.12, 0.12, size=3)
             sampled_pos = nominal_ee + offset
             sampled_pos[2] = np.clip(sampled_pos[2], 0.30, 0.95)
         elif self.curriculum_stage == 2:
             # 阶段 2：机械臂前向半球灵巧工作空间 (正前扇区 120°，消除直接跳入后侧死区与极端奇异点)
-            radius = np.random.uniform(0.20, 0.40)
-            theta = np.random.uniform(-np.pi / 3.0, np.pi / 3.0)  # ±60° (正前方 120° 扇面)
-            z = np.random.uniform(0.40, 0.80)
+            radius = self.np_random.uniform(0.20, 0.40)
+            theta = self.np_random.uniform(-np.pi / 3.0, np.pi / 3.0)  # ±60° (正前方 120° 扇面)
+            z = self.np_random.uniform(0.40, 0.80)
             sampled_pos = np.array([radius * np.cos(theta), radius * np.sin(theta), z], dtype=np.float64)
         else:
             # 阶段 3：全域全向极值点
-            radius = np.random.uniform(0.18, 0.48)
-            theta = np.random.uniform(-np.pi, np.pi)
-            z = np.random.uniform(0.25, 0.85)
+            radius = self.np_random.uniform(0.18, 0.48)
+            theta = self.np_random.uniform(-np.pi, np.pi)
+            z = self.np_random.uniform(0.25, 0.85)
             sampled_pos = np.array([radius * np.cos(theta), radius * np.sin(theta), z], dtype=np.float64)
 
         # 期望姿态：默认末端工具对准地面 (w, x, y, z)
@@ -317,7 +343,7 @@ class ArmEnv(gym.Env):
 
         # 2. 初始姿态设定 (阶段 3 加入微随机扰动)
         if self.curriculum_stage == 3:
-            init_q = np.random.uniform(-0.15, 0.15, size=self.nu)
+            init_q = self.np_random.uniform(-0.15, 0.15, size=self.nu)
         else:
             init_q = np.zeros(self.nu, dtype=np.float64)
 
@@ -392,6 +418,10 @@ class ArmEnv(gym.Env):
             last_action=self.last_action, qvel_scale=self.qvel_max,
             delta_coef=self.delta_coef,
         )
+
+        if self.reward_mode == "distance":
+            total_reward = -dist / 0.10
+            reward_terms = {"distance": total_reward}
 
         self.last_action[:] = action
         obs = self._get_obs()
