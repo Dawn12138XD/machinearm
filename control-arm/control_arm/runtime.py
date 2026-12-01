@@ -20,7 +20,7 @@ import numpy as np
 
 from .backend.dual_arm_control import (ITERATIONS, PARTICLES, TARGET_RESET_DISTANCE,
                                        AdaptiveLRScheduler)
-from .hardware import MOTOR_ACCEL_MAX, MOTOR_SPEED_MAX, STILL, Calibration, SerialArm
+from .hardware import H7_HANGING_Q0_DEG, MOTOR_ACCEL_MAX, MOTOR_SPEED_MAX, STILL, Calibration, SerialArm
 from .model import FrameHistory, Scene, capture_frames
 from .records import Archive, Telemetry, atomic_write, identifier
 from .rl_contract import PERIOD, action_target, constrain, observation
@@ -324,7 +324,7 @@ class Runtime:
             raise ValueError("两只臂不能绑定同一板卡身份")
         self.stop(group)
         fields = {"identity": board, "group": group, "port_hint": arm.serial.port,
-                  "protocol": "h7-timed-1", "model_ref": self.scene.model_ref,
+                  "protocol": "h7-timed-2", "model_ref": self.scene.model_ref,
                   "signature": self.scene.registry.signature(group),
                   "motors": {j.key: {"id": j.motor+1, "fdcan": 2 if j.motor in (0, 2, 3) else 1}
                              for j in arm.axes if j.motor is not None}}
@@ -508,6 +508,37 @@ class Runtime:
     def finish_calibration(self):
         self.stop_all()
         self.preview = self.preview_group = self.draft = None
+
+    def import_board_calibration(self, group, margin_deg):
+        arm = self.arms[group]
+        if self.scene.name != "arm4" or group != "arm":
+            raise ValueError("达妙下垂标定对应内置 arm4 单臂 CAD 坐标")
+        if self.preview is not None or not arm.device:
+            raise ValueError("请结束标定预览并登记当前板卡")
+        frame = self._calibration_feedback(arm)
+        received = arm.serial.board_calibration
+        if not received or received[0] != frame.identity or not received[1].calibrated:
+            raise ValueError("缺少身份匹配的达妙 Flash 下垂标定，请核对后重新连接")
+        if self._zero_epoch(arm):
+            raise ValueError("该板卡有电机存零记录，请重新完整标定")
+        report = received[1]
+        fields = dict(device=arm.device, model_ref=self.scene.model_ref, group=group,
+                      joint_sig=self.scene.registry.signature(group), q0=tuple(np.deg2rad(H7_HANGING_Q0_DEG)),
+                      m0=report.zero_deg, direction=report.direction, ratio=(1.,)*7,
+                      motor_min=report.min_deg, motor_max=report.max_deg,
+                      margin=(float(np.deg2rad(margin_deg)),)*7)
+        candidate = Calibration("", **fields).check(self.scene, group, arm.device)
+        for joint in arm.axes:
+            slot = joint.motor
+            lo, hi = candidate.bounds(joint)
+            if not lo <= candidate.to_model(frame.states[slot].position_deg, slot) <= hi:
+                raise ValueError(f"{joint.key} 当前角度越出标定有效行程")
+        self.stop(group)
+        ref = self.archive.save("calibrations", arm.device.split("/")[0], fields)
+        arm.calibration = Calibration(ref, **fields)
+        arm.confirmed = False
+        self.status = f"已导入达妙 Flash 标定 {ref}，请确认本次零位"
+        return ref
 
 
     def movable(self, arm):
@@ -1188,7 +1219,7 @@ class Worker:
             task = (stamp, method, args, kwargs)
             if method in ("stop", "stop_all", "switch", "disconnect", "begin_calibration",
                           "set_source", "set_tcp", "choose_algorithm", "load_calibration",
-                          "save_calibration", "hardware_zero"):
+                          "save_calibration", "import_board_calibration", "hardware_zero"):
                 self.latest.clear()
             if latest is None:
                 self.events.put(task)
@@ -1206,7 +1237,8 @@ class Worker:
         except Exception as error:
             self.results.put_nowait(("error", str(error)))
         finally:
-            if name in ("switch", "load_calibration", "save_calibration", "hardware_zero"):
+            if name in ("switch", "load_calibration", "save_calibration",
+                        "import_board_calibration", "hardware_zero"):
                 with self.lock:
                     self.fence += 1
                     self.latest.clear()

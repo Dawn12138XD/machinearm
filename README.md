@@ -30,6 +30,8 @@
 
 工作台的界面、算法、状态与执行文件按功能列在 [Control Arm 数据流与实现](control-arm/README.md#数据流与实现)。鼠标按键、PSO 开始及双目框选顺序见 [PSO 目标球与双目框选](control-arm/README.md#pso-目标球与双目框选)。
 
+实机逐关节和 PSO 共用达妙 H7 串口。菜单 **1 → 2** 查询七轴原始电机角并释放串口。菜单 **4** 连接板卡、登记设备，并可为内置 `arm4` 单臂导入板载 Flash 下垂标定。核对机械零位与软限位、确认标定并使能所需轴后，在关节页提交角度或在空间页启动 PSO。新固件保留达妙网页使用的原协议，通过新增的带时标状态、轴掩码位置参考和租约支持工作台运动。[实机操作说明](control-arm/README.md#实机连接标定与存零) · [固件协议](control-arm/firmware/README.md#串口协议)
+
 菜单 **3** 打开双臂仿真。左侧三维视口显示相机和黄色感知球，右侧上下排列左右 RGB。框选并定位成功后显示同帧真值、解算坐标、差值范数、检测置信度和青色目标框。 [control-arm/control_arm/pages.py:965](control-arm/control_arm/pages.py#L965)
 
 

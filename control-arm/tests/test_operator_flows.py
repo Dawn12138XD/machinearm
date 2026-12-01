@@ -1,10 +1,11 @@
-"""Offscreen Qt acceptance for the PSO and stereo controls."""
+"""Offscreen Qt acceptance for hardware, PSO and stereo controls."""
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from PySide6 import QtCore as C, QtGui as G, QtTest as T, QtWidgets as W
@@ -13,6 +14,7 @@ from control_arm.app import PAGES, Window
 from control_arm.pages import VisionPage
 from control_arm.records import Archive
 from control_arm.vision import VisionView
+from test_hardware_interop import SimulatedPort
 
 
 def pixel_at(viewport, point):
@@ -45,6 +47,40 @@ class TestOperatorFlows(unittest.TestCase):
                 return
             T.QTest.qWait(15)
         self.fail(detail())
+
+    def test_hardware_window_imports_flash_and_displays_serial_joint_angle(self):
+        folder = self.enterContext(TemporaryDirectory())
+        board = SimulatedPort(42)
+        board.position[0] = .5
+        self.enterContext(patch("serial.Serial", return_value=board))
+        window = Window("arm4", mode="hardware", page="关节", archive=Archive(Path(folder)),
+                        restore_workspace=False)
+        self.addCleanup(window.close)
+        window.show()
+        group = "arm"
+        joints = window.pages["关节"]
+        joints.refresh(window.worker.view, group)
+        entry = joints.joint_rows[0]
+        self.assertIn("等待实际反馈", entry.values.text())
+        self.assertFalse(entry.goal.isEnabled())
+
+        window.open_page("硬件")
+        hardware = window.pages["硬件"]
+        hardware.port.setEditText("COM801")
+        hardware.connect()
+        self.wait_until(lambda: hardware.raw.item(0, 1) is not None
+                        and hardware.raw.item(0, 1).text() == "0.50", lambda: hardware.state.text())
+        window.group_call("register_device", "h7-qt")
+        self.wait_until(lambda: hardware.device.currentData() is not None, lambda: hardware.state.text())
+        import_button = next(b for b in hardware.findChildren(W.QPushButton)
+                             if b.text() == "导入达妙 Flash 标定")
+        with patch.object(W.QInputDialog, "getDouble", return_value=(2., True)):
+            T.QTest.mouseClick(import_button, C.Qt.MouseButton.LeftButton)
+        self.wait_until(lambda: hardware.calib.currentData() is not None, lambda: hardware.state.text())
+        window.open_page("关节")
+        self.wait_until(lambda: "电机 0.50°" in entry.values.text(), lambda: entry.values.text())
+        self.assertIn("-0.50°", entry.values.text())
+        self.assertTrue(all(cmd in (0x32, 0x19) for cmd, _ in board.sent))
 
     def test_start_pso_and_drag_both_arms_to_reachable_targets(self):
         folder = self.enterContext(TemporaryDirectory())

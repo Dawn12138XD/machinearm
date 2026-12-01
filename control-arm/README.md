@@ -48,13 +48,17 @@
 
 ### 实机连接、标定与存零
 
-1. 在「硬件」选择臂和 COM，连接读取回传。首次绑定选「登记当前板卡」，确认线缆对应，并输入由字母、数字、点、下划线或短横线组成的设备 ID。板卡身份由固件返回，COM 号是连接提示。旧固件的 `0x81` 可以查看原始回读，运动所需逐轴年龄和身份来自新版 `0x83`。详见固件说明。[firmware/README.md:1](firmware/README.md#L1)
+1. 在「硬件」选择臂和 COM，连接后查看串口实际电机角（°）及运行状态。首次绑定选「登记当前板卡」，确认线缆对应，并输入设备 ID，可用字母、数字、点、下划线或短横线。板卡身份由固件返回，COM 号用于提示连接。原固件的 `0x81` 支持只读查看。工作台运动凭 `0x84` 回显、板卡身份和逐轴 CAN 年龄解锁。状态未刷新或报告 CAN 离线时，先检查电机供电、CAN 和串口占用。[control_arm/pages.py:271](control_arm/pages.py#L271) · [固件协议](firmware/README.md#串口协议)
 2. 让实体臂静止、失能并有可靠支撑。进入标定预览，在完整模型上调各轴至实体参考姿态，点「采集第一参考姿态」。再在已知安全范围内摆放一组不同姿态，用预览对齐后点「采集第二点／补齐各轴」。两点采集可分轴累积。已核验的方向和倍率也可手动填入，此时保存前恢复第一参考姿态。原始电机反馈始终由串口更新。[control_arm/pages.py:369](control_arm/pages.py#L369) · [control_arm/runtime.py:439](control_arm/runtime.py#L439)
 3. 逐轴填电机坐标的下限、上限，或在当前已确认安全的姿态选中表格行再采集端点。填写制动余量（关节 °）后保存。软件零位可沿用现有档案的参考模型姿态和方向倍率，用新鲜静止反馈更新电机零偏。此前迁入的 JSON 放在 `local/legacy`，可由「载入旧限位与倍率」读取并重新核验零位。标定档案存放在 `local/calibrations`，设备档案在 `local/devices`。
 4. 重启、重新连接或加载旧档案后，在硬件页「确认本次零位」，核验实际装配与电机零点，再使能目标轴。关节页选择可动轴并修改目标，或者空间页显式启动 PSO。用户零位是标定参考姿态。仿真 MJCF 零位按模型坐标定义，实机 H7 MIT 字段还受板端 PMAX 和控制速度约束。[control_arm/hardware.py:61](control_arm/hardware.py#L61)
 5. 「电机存零」是独立维护操作。选择一轴，在当前机械零点确认失能、静止后点击。请求提交前，程序记录本次板卡标定失效，并撤销待发参考。ACK 表明板卡已受理。检查新电机回读并完整重做该板卡标定。软件归零、软件零位标定及电机存零分别对应运动、写标定档案和发送 H7 维护命令。[control_arm/runtime.py:365](control_arm/runtime.py#L365)
 
-实机互通的软件验收用双向字节流代替物理串口，沿用主机的查询、帧解析、标定、运动指令和反馈映射。覆盖只读检测、命令应答、角度回读、停止与失能、换 COM 后重新确认、左右设备隔离，以及坏校验、错回显、身份不符、旧反馈和板卡拒绝。实体台架单独验收。[tests/test_hardware_interop.py:96](tests/test_hardware_interop.py#L96) · [tests/test_control_arm.py:717](tests/test_control_arm.py#L717)
+**从达妙 Flash 导入单臂标定。** 在模型页加载内置 `arm4`，回到硬件页登记设备，保持七轴静止失能。核对实体臂采用达妙下垂参考姿态及软限位后，点击「导入达妙 Flash 标定」，填写按设备验证的关节制动余量。界面起始值 2°，可填 0.01–180°，实际范围还需每轴有效行程包含参考姿态且当前角未越限。导入采用板载电机零偏和方向、1∶1 倍率、CAD 下垂角 `[-69, -88, 0, 0, 0, 0, 0]°` 及板载电机坐标的软限位。成功后生成本机档案，接着按「确认本次零位」。板卡未标定、身份不匹配、已有电机存零记录或模型不匹配时，按手动标定流程处理。板载软限位应由操作者确认与实体机构相容。双臂和其他模型沿用各自的设备与标定流程。[control_arm/pages.py:376](control_arm/pages.py#L376) · [control_arm/runtime.py:512](control_arm/runtime.py#L512) · [firmware/User/arm_kin_dyn.c:27](firmware/User/arm_kin_dyn.c#L27)
+
+工作台目录下的 `python -m control_arm.backend.dm_motor_serial COM11 --calibration` 可额外只读显示板载零偏、方向和软限位，适用于达妙原固件和新固件。关节页用模型标定姿态作用户角原点。空间页用带标定的模型角做 FK 和 PSO，按 XYZ 提交世界坐标目标。两页的目标、参考和实际角可在监测页分别查看。输出异常先停止任务，按底栏状态检查串口、反馈年龄、使能和限位，再重新开始。[control_arm/backend/dm_motor_serial/__main__.py:21](control_arm/backend/dm_motor_serial/__main__.py#L21) · [control_arm/runtime.py:854](control_arm/runtime.py#L854)
+
+实机互通的软件验收使用双向模拟串口和真实 MuJoCo 模型，覆盖 Flash 标定导入、逐关节及 PSO 的位置帧、角度回读、保持、失能、换口后确认及左右设备隔离。坏校验、错回显、身份不符、旧反馈和板卡拒绝均有用例。实体台架单独验收。[tests/test_hardware_interop.py:118](tests/test_hardware_interop.py#L118) · [tests/test_control_arm.py:717](tests/test_control_arm.py#L717)
 
 ### 档案与训练
 
@@ -98,7 +102,7 @@
 | PPO/SAC 推理与训练 | [pages.py:113](control_arm/pages.py#L113) 目标与策略包， [training.py:199](control_arm/training.py#L199) 独立训练入口 | [policy.py:117](control_arm/policy.py#L117) 校验模型、TCP 与权重 → `ppo/ppo_agent.py` 或 `sac/sac_agent.py` 的 Actor → `rl_contract.py` 观测与有界动作 → [runtime.py:920](control_arm/runtime.py#L920) 仿真参考与反馈。训练使用 `backend/ppo/train.py` 或 `backend/sac/train.py`，对应 `arm_env.py` 提供环境，`training.py` 评估和导出。 |
 | 双目定位及评估 | [viewport.py:262](control_arm/viewport.py#L262) 拖黄色球 → [runtime.py:742](control_arm/runtime.py#L742) 修改场景位置，[pages.py:965](control_arm/pages.py#L965) 框选与导出 | [model.py:338](control_arm/model.py#L338) 加载 `upper_body.xml` 的相机外参和 `tracker/scene.xml` 的球 → [simulation.py:41](control_arm/backend/tracker/simulation.py#L41) 在主场景副数据区渲染 → [vision.py:35](control_arm/vision.py#L35) 同帧采集 → [service.py:272](control_arm/backend/tracker/service.py#L272) 输出配对检测框、置信度和经 `triangulation.py` 解算的坐标 → [pages.py:881](control_arm/pages.py#L881) 高亮目标框，[evaluation.py:10](control_arm/backend/tracker/evaluation.py#L10) 对比真值与导出，[runtime.py:734](control_arm/runtime.py#L734) 发布有效世界估计。 |
 | 仿真、场景与固定视口 | [app.py:84](control_arm/app.py#L84) 场景、模式和控制组 | [model.py:338](control_arm/model.py#L338) 装载模型、关节和参考系，`backend/dual_arm_model.py` 组装 `upper_body.xml` 和 `models/arm4/arm4_final_gripper.xml` → [runtime.py:990](control_arm/runtime.py#L990) 积分并读回 qpos/qvel → `viewport.py` 渲染、`pages.py` 显示。 |
-| COM、标定及存零 | [pages.py:271](control_arm/pages.py#L271) COM、设备、使能， [pages.py:388](control_arm/pages.py#L388) 轴映射、限位和零位 | `runtime.py` 核验运行状态，`records.py` 存档 → [hardware.py:61](control_arm/hardware.py#L61) 坐标换算与有效限位 → `backend/dm_motor_serial/__init__.py` USART → [firmware/main.c:524](firmware/main.c#L524) 命令检查与 CAN 执行。反馈回主机经新鲜度检查，再更新角度、连接状态和 FK。 |
+| COM、标定及存零 | [pages.py:271](control_arm/pages.py#L271) COM、设备、使能和 Flash 导入，`pages.py` 的标定页填写轴映射、限位和软件零位 | [h7.py:45](control_arm/backend/dm_motor_serial/h7.py#L45) 解码 Flash 只读报告，[runtime.py:512](control_arm/runtime.py#L512) 验证单臂姿态并由 `records.py` 写档。逐关节和 PSO 都由 [runtime.py:1021](control_arm/runtime.py#L1021) 采样轨迹 → [hardware.py:113](control_arm/hardware.py#L113) 按标定编码电机角并校验身份和轴状态 → `backend/dm_motor_serial/__init__.py` 收发 USART → [firmware/main.c:347](firmware/main.c#L347) 校验轴掩码、范围及 CAN 年龄 → H7 执行 MIT 参考。时标反馈返回 `h7.py`、`runtime.py` 和页面更新实际角及 FK。 |
 | 模型导入、组装、分组和 TCP | [pages.py:604](control_arm/pages.py#L604) 模型页，`assembly_editor.py` 装配编辑，`joint_editor.py` 控制组 | `assembly.py` 编译组件树，`model.py` 管理 MJCF/URDF、控制组与 TCP 版本，`compatibility.py` 检查兼容性，`records.py` 写档。预览由 `viewport.py` 绘制，显式加载由 `runtime.py` 事务切换。 |
 | 总览、监测、档案与导出 | [app.py:52](control_arm/app.py#L52) 总览和状态， [pages.py:532](control_arm/pages.py#L532) 曲线和导出 | [runtime.py:1038](control_arm/runtime.py#L1038) 生成快照与遥测，`widgets.py` 缓存显示数据，`records.py` 按会话保存档案与 CSV/JSON。 |
 
@@ -107,7 +111,7 @@
 | 参数 | 默认或有效范围 | 调整作用 |
 | --- | --- | --- |
 | MuJoCo 物理步 / 平台策略周期 | 2 ms / 20 ms | 模型与训练契约共同确定。更改周期需要重新验证策略。 |
-| 规划速度 / 加速度 / jerk | 仿真 1.2 rad/s、3 rad/s²，实机 0.35 rad/s、0.75 rad/s²，jerk 12 rad/s³ | 转换到电机坐标后再受板端 1.5 rad/s、3.5 rad/s² 限制。降低可延长规划时间。 |
+| 规划速度 / 加速度 / jerk | 仿真 1.2 rad/s、3 rad/s²，实机 0.35 rad/s、0.75 rad/s²，jerk 12 rad/s³ | 主机按电机坐标另限 1.5 rad/s、3.5 rad/s²，板端沿用达妙本地参考约束，基础为 2.8 rad/s 和 9.5 rad/s²。降低主机限幅可延长规划时间。 |
 | 规划时长 | 0.12–30 s | 五次多项式在区间内搜索共同时间并检查解析极值。过严或差距过大时可能拒绝规划。 |
 | 碰撞筛查 | 2 mm 几何距离、轨迹采样间隔上界约 0.025 rad | 使用凸近似几何筛查。小于该步幅的瞬时接触仍有可能，现场须验证。 |
 | PSO 粒子 / 迭代 | 24 / 16，可调 8–80 / 4–80 | 空间页待机时按当前控制组应用，本次会话有效。增大会扩大搜索预算，异步任务有 0.30 s 协作取消预算。[control_arm/runtime.py:751](control_arm/runtime.py#L751) · [control_arm/spatial.py:28](control_arm/spatial.py#L28) |

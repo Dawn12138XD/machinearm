@@ -282,6 +282,8 @@ class HardwarePage(Page):
                                   button("登记当前板卡", self.register)))
         self.layout.addLayout(row(label("标定档案"), self.calib,
                                   button("加载", self.load), button("确认本次零位", self.confirm)))
+        self.layout.addLayout(row(button("导入达妙 Flash 标定", self.import_board_calibration),
+                                  label("内置 arm4 单臂 · 登记板卡后，核对下垂零位和软限位")))
         self.axis = W.QComboBox()
         self.layout.addLayout(row(self.axis, button("使能", lambda: self.enable(True)),
                                   button("失能", lambda: self.enable(False)),
@@ -370,6 +372,14 @@ class HardwarePage(Page):
     def confirm(self):
         if confirm(self, "确认实体装配、关节传动和电机零点与标定一致。"):
             self.window.group_call("confirm_hardware")
+
+    def import_board_calibration(self):
+        margin, ok = W.QInputDialog.getDouble(
+            self, "导入达妙 Flash 标定",
+            "确认下垂零位与内置 arm4 一致、板端软限位适用于当前实体臂。输入每轴制动余量（°）。",
+            2., .01, 180., 2)
+        if ok:
+            self.window.group_call("import_board_calibration", margin)
 
     def enable(self, enabled):
         if enabled and not confirm(self, "使能后电机会建立位置保持力矩。确认机械臂已支撑且工作区安全。"):

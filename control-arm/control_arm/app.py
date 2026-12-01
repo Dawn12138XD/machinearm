@@ -336,6 +336,11 @@ class Window(W.QMainWindow):
             self.notice(f"已保存 {value}")
             if name == "save_calibration":
                 self.pages["硬件"].archives()
+        elif name == "import_board_calibration":
+            hardware = self.pages["硬件"]
+            hardware.archives()
+            select_value(hardware.calib, value)
+            self.notice(f"已导入 {value}。核对实体臂后点击「确认本次零位」。")
         elif name in ("bundle_archive", "import_archive", "retire_archive", "register_device"):
             self.pages["硬件"].archives()
             self.pages["模型"].archives()

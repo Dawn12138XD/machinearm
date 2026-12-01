@@ -33,7 +33,7 @@ def wait_for(test, timeout=2.5):
 
 
 class FirmwareLoop(DmMotorSerial):
-    """Deterministic 0x83 and ACK fixture. No physical serial traffic."""
+    """Deterministic 0x84 and ACK fixture. No physical serial traffic."""
     instances = []
 
     def __init__(self, port):
@@ -789,7 +789,8 @@ class TestPlatform(unittest.TestCase):
         runtime.adjust_preview("arm", model_zero+np.r_[[3.]*7, 0.])
         np.testing.assert_allclose(runtime.capture_mapping("arm", second=True), slopes)
         runtime.save_calibration("arm", [1]*7, [1]*7, [-80]*7, [80]*7, [2]*7, use_measured=True)
-        self.assertTrue(all(cmd == QUERY_TIMED for cmd, _ in wire.sent))
+        self.assertTrue(all(cmd == QUERY_TIMED or (cmd, payload) == (0x19, b"\x03")
+                            for cmd, payload in wire.sent))
         runtime.tick()
         np.testing.assert_allclose(runtime.actual(arm)[0][:7], np.deg2rad(model_zero[:7]+3.))
         limited = arm.calibration.bounds(arm.axes[0])
