@@ -1,0 +1,1043 @@
+"""New joint, space, calibration, telemetry, model, vision and device pages."""
+from pathlib import Path
+from queue import Empty
+
+import numpy as np
+import pyqtgraph as pg
+from scipy.spatial.transform import Rotation
+from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
+
+from .backend.arm4_models import VARIANTS
+from .assembly_editor import AssemblyEditor
+from .backend.dm_motor_serial import list_serial_ports
+from .hardware import legacy_seed
+from .joint_editor import JointEditor
+from .model import GROUP_LABELS, import_model
+from .policy import ROOT as POLICY_ROOT
+from .records import ROOT
+from .widgets import JointRow, Page, button, label, row, silent, spin
+
+
+def choose_file(parent, description, pattern, initial="", save=False):
+    picker = W.QFileDialog.getSaveFileName if save else W.QFileDialog.getOpenFileName
+    return picker(parent, description, str(initial), pattern)[0]
+
+
+def confirm(parent, message):
+    return W.QMessageBox.question(parent, "确认操作", message) == W.QMessageBox.StandardButton.Yes
+
+
+def item_value(box, default=None):
+    value = box.currentData()
+    return value if value is not None else default
+
+
+def select_value(box, value):
+    i = box.findData(value)
+    if i >= 0:
+        box.setCurrentIndex(i)
+
+
+def choices(box, values, selected=None):
+    with silent(box):
+        box.clear()
+        for text, value in values:
+            box.addItem(text, value)
+        select_value(box, selected)
+
+
+class JointPage(Page):
+    def __init__(self, window, readonly=False):
+        title = "每轴反馈" if readonly else "关节角度控制"
+        super().__init__(title, "角度以用户参考姿态为 0°。曲线显示参考和实际，反馈控件只读。")
+        self.window, self.joint_rows = window, []
+        self.readonly = readonly
+        self.status = label()
+        self.layout.addWidget(self.status)
+        if not readonly:
+            self.layout.addLayout(row(
+                button("全部归零", lambda: window.group_call("move_pose"), True),
+                button("停止", lambda: window.group_call("stop")),
+                button("保存姿态", self.save_pose), button("加载姿态", self.load_pose)))
+            self.layout.addLayout(row(
+                button("开始失重示教", lambda: window.group_call("teach", True)),
+                button("结束示教", lambda: window.group_call("teach", False)),
+                button("保存示教", self.save_teach), button("回放", self.replay)))
+        self.rows_layout = W.QVBoxLayout()
+        self.layout.addLayout(self.rows_layout)
+        self.finish()
+
+    def bind(self, view, group):
+        while self.rows_layout.count():
+            self.rows_layout.takeAt(0).widget().deleteLater()
+        self.joint_rows = []
+        for i, joint in enumerate(view.scene.axes[group]):
+            entry = JointRow(joint.key,
+                             lambda value, k=i: self.window.call("set_joint", group, k, value,
+                                                                  latest=("joint", group, k)),
+                             lambda check, k=i: self.window.call("fix", group, k, check),
+                             lambda torque, k=i: self.window.call("jog_teach", group, k, torque,
+                                                                   latest=("teach", group, k)),
+                             self.readonly)
+            self.rows_layout.addWidget(entry)
+            self.joint_rows.append(entry)
+
+    def refresh(self, view, group):
+        arm = view.arms[group]
+        self.status.setText(f"{GROUP_LABELS.get(group, group)}  ·  {arm.owner}  ·  {arm.status}")
+        for i, (entry, joint) in enumerate(zip(self.joint_rows, view.scene.axes[group])):
+            entry.update_values(arm, joint, i, view.mode, view.preview_group is not None)
+            entry.show_curve(self.window.history.get(view.session, group, joint.key), arm.q0[i])
+
+    def save_pose(self):
+        name, ok = W.QInputDialog.getText(self, "保存当前实测姿态", "姿态名称（字母或数字）")
+        if ok and name:
+            self.window.group_call("save_pose", name)
+
+    def load_pose(self):
+        path = choose_file(self, "加载姿态并执行", "姿态 (*.json)", ROOT / "poses")
+        if path:
+            self.window.group_call("load_pose", path)
+
+    def save_teach(self):
+        path = choose_file(self, "保存示教", "示教 (*.json)", "teach.json", save=True)
+        if path:
+            self.window.group_call("save_teach", path)
+
+    def replay(self):
+        path = choose_file(self, "选择示教轨迹", "示教 (*.json)")
+        if path:
+            self.window.group_call("replay", path)
+
+
+class SpatialPage(Page):
+    def __init__(self, window):
+        super().__init__("空间点位控制", "选算法、目标来源和 TCP，设好目标后点「开始跟踪」。")
+        self.window = window
+        self.source, self.algorithm, self.frame, self.tcp = (W.QComboBox() for _ in range(4))
+        for box in (self.frame, self.tcp):
+            box.setSizeAdjustPolicy(W.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            box.setMinimumContentsLength(18)
+        choices(self.algorithm, [(key, key) for key in ("PSO", "PPO", "SAC")])
+        self.source.activated.connect(lambda: window.group_call("set_source", item_value(self.source)))
+        self.algorithm.activated.connect(lambda: window.group_call("choose_algorithm", self.algorithm.currentText()))
+        self.frame.activated.connect(lambda: self.refresh_edit(force=True))
+        self.tcp.activated.connect(lambda: window.group_call("set_tcp", item_value(self.tcp)))
+        self.layout.addLayout(row(label("算法"), self.algorithm, label("目标来源"), self.source))
+        self.layout.addLayout(row(label("表达参考系"), self.frame, label("TCP"), self.tcp))
+        self.target_help = label("", "muted")
+        self.layout.addWidget(self.target_help)
+        self.xyz = [spin(-20, 20, decimals=4, step=.01) for _ in range(3)]
+        self.rpy = [spin(-360, 360, decimals=2, step=5.) for _ in range(3)]
+        self.pose = W.QCheckBox("使用姿态目标（固定轴 XYZ，°）")
+        self.layout.addLayout(row(label("XYZ（m）"), *self.xyz))
+        self.layout.addWidget(self.pose)
+        self.layout.addLayout(row(label("RPY（°）"), *self.rpy))
+        for widget in self.xyz+self.rpy:
+            widget.valueChanged.connect(self.submit_target)
+        self.pose.toggled.connect(lambda _: self.submit_target())
+        self.layout.addLayout(row(button("对准当前 TCP", lambda: window.group_call("align_target")),
+                                  button("开始跟踪", lambda: window.group_call("start_space"), True),
+                                  button("停止", lambda: window.group_call("stop"))))
+        self.status, self.position, self.metrics = label(), label(), label()
+        for item in (self.status, self.position, self.metrics):
+            self.layout.addWidget(item)
+        self.particles = spin(8, 80, 24, 0, 1)
+        self.iters = spin(4, 80, 16, 0, 1)
+        self.layout.addLayout(row(label("PSO 粒子／迭代"), self.particles, self.iters,
+                                  button("应用", lambda: window.group_call(
+                                      "parameters", self.particles.value(), self.iters.value()))))
+        self.layout.addLayout(row(button("加载策略包", self.choose_policy),
+                                  button("加载迁入的旧权重", self.choose_legacy)))
+        self.joints = JointPage(window, readonly=True)
+        self.joints.setMinimumHeight(350)
+        self.layout.addWidget(self.joints)
+        self.finish()
+
+    def bind(self, view, group):
+        arm = view.arms[group]
+        with silent(self.algorithm):
+            select_value(self.algorithm, arm.algorithm)
+        sources = [("手动 XYZ", "manual")]
+        if view.mode == "simulation":
+            sources += [("仿真小球（真值）", "ball"), ("仿真双目（估计）", "stereo")]
+        choices(self.source, sources, arm.source)
+        frames = tuple(view.frames.transforms) if view.frames else ("world",)
+        choices(self.frame, [(key, key) for key in frames], item_value(self.frame, "world"))
+        candidates = view.scene.hardware_tcps(group) if view.mode == "hardware" else view.scene.tcps[group]
+        if not candidates and view.mode == "simulation":
+            candidates = view.scene.tcp_candidates(group)
+        choices(self.tcp, [(key, key) for key in candidates], arm.tcp_key)
+        self.update_target_help(view, arm)
+        self.joints.bind(view, group)
+        self.refresh_edit(force=True)
+
+    def submit_target(self):
+        current_source = item_value(self.source, "manual")
+        if current_source == "stereo":
+            return
+        quat = None
+        if self.pose.isChecked():
+            xyzw = Rotation.from_euler("xyz", [w.value() for w in self.rpy], degrees=True).as_quat()
+            quat = tuple(xyzw[[3, 0, 1, 2]])
+        self.window.group_call("set_target", tuple(w.value() for w in self.xyz), quat,
+                               item_value(self.frame, "world"), latest=("target", self.window.group))
+
+    def refresh_edit(self, force=False):
+        view, group = self.window.worker.view, self.window.group
+        if group not in view.arms or (not force and any(w.hasFocus() for w in self.xyz+self.rpy)):
+            return
+        target = view.arms[group].manual
+        xyz = np.asarray(target.xyz) if target else np.zeros(3)
+        quat = target.quaternion if target else None
+        frame = item_value(self.frame, "world")
+        if frame != "world" and (not view.frames or frame not in view.frames.transforms):
+            frame = "world"
+        if frame != "world":
+            xyz = view.frames.point(xyz, frame, "world")
+        with silent(*self.xyz, *self.rpy, self.pose):
+            for widget, value in zip(self.xyz, xyz):
+                widget.setValue(float(value))
+            self.pose.setChecked(quat is not None)
+            if quat is not None:
+                rotation = Rotation.from_quat(np.asarray(quat)[[1, 2, 3, 0]])
+                if frame != "world":
+                    rotation = Rotation.from_matrix(view.frames.lookup(frame, "world")[:3, :3]) * rotation
+                for widget, value in zip(self.rpy, rotation.as_euler("xyz", degrees=True)):
+                    widget.setValue(value)
+
+    def refresh(self, view, group):
+        arm = view.arms[group]
+        if view.frames and self.frame.count() == 1 and len(view.frames.transforms) > 1:
+            choices(self.frame, [(key, key) for key in view.frames.transforms], "world")
+        with silent(self.algorithm, self.tcp, self.source):
+            select_value(self.algorithm, arm.algorithm)
+            select_value(self.tcp, arm.tcp_key)
+            select_value(self.source, arm.source)
+        stereo = arm.source == "stereo"
+        self.update_target_help(view, arm)
+        for widget in self.xyz+[self.pose]:
+            widget.setEnabled(not stereo)
+        for widget in self.rpy:
+            widget.setEnabled(not stereo and self.pose.isChecked())
+        self.refresh_edit()
+        target = arm.target.xyz if arm.target else None
+        tcp = arm.tcp
+        fmt = lambda a: "—" if a is None else ", ".join(f"{x:.4f}" for x in a)
+        error = f"{np.linalg.norm(np.subtract(target, tcp))*1000:.1f} mm" if target and tcp else "—"
+        self.position.setText(f"世界目标 {fmt(target)} m  |  TCP {fmt(tcp)} m  |  误差 {error}")
+        self.status.setText(arm.status)
+        if arm.metrics:
+            error, angle, steps, ms, _ = arm.metrics
+            text = f"逆解 {error*1000:.1f} mm，{steps} 代，{ms:.1f} ms"
+            self.metrics.setText(text + (f"，姿态差 {np.rad2deg(angle):.1f}°" if angle is not None else ""))
+        else:
+            self.metrics.clear()
+        self.joints.refresh(view, group)
+
+    def update_target_help(self, view, arm):
+        if view.mode == "hardware":
+            text = "在 XYZ 栏输入所选参考系中的目标位置。确认零位并使能目标轴后，可启动跟踪。"
+        elif arm.source == "stereo":
+            text = "前往「视觉」，启动双目并在左右画面框选同一目标。定位成功后回到此页开始跟踪。"
+        else:
+            text = ("先在左侧三维视口上方选移动平面或轴，再按住 Ctrl＋鼠标左键拖动所选机械臂的目标球。"
+                    "初始球位于 TCP，需移动目标才会带动机械臂。"
+                    "勾选「使用姿态目标」后，可用 Ctrl＋右键横拖旋转，旋转轴为所选轴或平面的法向。"
+                    "也可直接输入 XYZ 和 RPY。")
+            if view.scene.name == "dual":
+                text = "左臂是蓝球，右臂是橙球。" + text
+        if self.target_help.text() != text:
+            self.target_help.setText(text)
+
+    def choose_policy(self):
+        refs = self.window.archive.list("policies")
+        item, ok = W.QInputDialog.getItem(self, "策略包", "训练工具导出的版本", refs, editable=False)
+        if ok and item:
+            algorithm = item.split("-", 1)[0].upper()
+            self.window.group_call("set_policy", algorithm, item)
+
+    def choose_legacy(self):
+        algo = self.algorithm.currentText()
+        if algo not in ("PPO", "SAC"):
+            self.window.notice("选择 PPO 或 SAC 后再加载")
+            return
+        path = choose_file(self, "旧检查点，仅供仿真验证", "PyTorch (*.pt)",
+                           POLICY_ROOT / algo.lower() / "best_model.pt")
+        if path:
+            self.window.group_call("set_policy", algo, path, True)
+
+
+class HardwarePage(Page):
+    def __init__(self, window):
+        super().__init__("硬件管理", "每只实体臂使用独立 COM 和板卡身份。连接先读取状态，须分别绑定设备与标定。")
+        self.window = window
+        self.port, self.device, self.calib = W.QComboBox(), W.QComboBox(), W.QComboBox()
+        self.port.setEditable(True)
+        self.device.activated.connect(self.port_hint)
+        self.layout.addLayout(row(label("串口"), self.port, button("刷新", self.ports)))
+        self.layout.addLayout(row(label("设备档案"), self.device, button("刷新档案", self.archives)))
+        self.layout.addLayout(row(button("连接并读取反馈", self.connect, True),
+                                  button("断开", lambda: window.group_call("disconnect")),
+                                  button("登记当前板卡", self.register)))
+        self.layout.addLayout(row(label("标定档案"), self.calib,
+                                  button("加载", self.load), button("确认本次零位", self.confirm)))
+        self.axis = W.QComboBox()
+        self.layout.addLayout(row(self.axis, button("使能", lambda: self.enable(True)),
+                                  button("失能", lambda: self.enable(False)),
+                                  button("电机存零", self.hardware_zero)))
+        self.state = label()
+        self.raw = W.QTableWidget(7, 6)
+        self.raw.setHorizontalHeaderLabels(["轴", "电机角 °", "速度 rad/s", "力矩 N·m", "温度 °C", "状态"])
+        self.raw.horizontalHeader().setSectionResizeMode(W.QHeaderView.ResizeMode.Stretch)
+        self.raw.setEditTriggers(W.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.raw.setMinimumHeight(265)
+        self.layout.addWidget(self.state)
+        self.layout.addWidget(self.raw)
+        self.finish()
+
+    def ports(self):
+        current = self.port.currentText()
+        ports = list_serial_ports()
+        choices(self.port, [(name + (" · 控制板" if match else ""), name)
+                            for name, (_, match) in ports.items()])
+        if current and not any(current.startswith(p) for p in ports):
+            self.port.setEditText(current)
+
+    def archives(self):
+        for box, kind, first in ((self.device, "devices", "新设备／只读"),
+                                 (self.calib, "calibrations", "选择标定版本")):
+            current = item_value(box)
+            choices(box, [(first, None), *[(r, r) for r in self.window.archive.list(kind)]], current)
+
+    def bind(self, view, group):
+        self.ports()
+        self.archives()
+        saved = self.window.requested_workspace
+        with silent(self.device, self.calib):
+            select_value(self.device, view.arms[group].device or saved.get("devices", {}).get(group))
+            selected = view.arms[group].calibration
+            select_value(self.calib, selected.ref if selected else saved.get("calibrations", {}).get(group))
+        self.port_hint()
+        choices(self.axis, [("全部实体轴", None)]+[(j.key, i) for i, j in enumerate(
+            view.scene.axes[group]) if j.motor is not None])
+
+    def port_hint(self):
+        ref = item_value(self.device)
+        if ref is None:
+            return
+        try:
+            fields, _ = self.window.archive.load("devices", ref)
+            port = fields.get("port_hint")
+            if port:
+                index = self.port.findData(port)
+                if index >= 0:
+                    self.port.setCurrentIndex(index)
+                else:
+                    self.port.setEditText(port)
+        except (OSError, ValueError, KeyError) as error:
+            self.window.notice(error)
+
+    def refresh(self, view, group):
+        arm = view.arms[group]
+        self.state.setText(f"{arm.connection}  ·  板卡 {arm.identity or '—'}  ·  档案 {arm.device or '—'}\n{arm.status}")
+        for i in range(7):
+            state = arm.raw[i] if i < len(arm.raw) else None
+            fields = (f"J{i+1}", *((
+                f"{state.position_deg:.2f}", f"{state.velocity_rad_s:.3f}", f"{state.torque_nm:.2f}",
+                f"{state.mos_temp}/{state.coil_temp}", str(state.state)) if state else ("—",)*5))
+            for j, value in enumerate(fields):
+                cell = self.raw.item(i, j)
+                if cell is None:
+                    self.raw.setItem(i, j, W.QTableWidgetItem(value))
+                elif cell.text() != value:
+                    cell.setText(value)
+
+    def connect(self):
+        port = self.port.currentText().split(" · ", 1)[0].strip()
+        self.window.group_call("connect", port, item_value(self.device))
+
+    def register(self):
+        name, ok = W.QInputDialog.getText(self, "登记实体设备", "确认接线并输入设备 ID")
+        if ok and name:
+            self.window.group_call("register_device", name)
+
+    def load(self):
+        ref = item_value(self.calib)
+        if ref:
+            self.window.group_call("load_calibration", ref)
+
+    def confirm(self):
+        if confirm(self, "确认实体装配、关节传动和电机零点与标定一致。"):
+            self.window.group_call("confirm_hardware")
+
+    def enable(self, enabled):
+        if enabled and not confirm(self, "使能后电机会建立位置保持力矩。确认机械臂已支撑且工作区安全。"):
+            return
+        self.window.group_call("enable", enabled, item_value(self.axis))
+
+    def hardware_zero(self):
+        axis = item_value(self.axis)
+        if axis is None:
+            self.window.notice("电机存零要求选择单个实体轴")
+            return
+        if confirm(self, "确认该轴已失能、静止并位于机械零点。存零会使该板卡旧标定失效。"):
+            self.window.group_call("hardware_zero", axis)
+
+
+class CalibrationPage(Page):
+    def __init__(self, window):
+        super().__init__("关节标定", "先在硬件页绑定板卡。完整标定需要已失能、受支撑的实体臂和新鲜反馈。预览只驱动三维模型。")
+        self.window = window
+        self.layout.addLayout(row(button("进入标定预览", lambda: window.group_call("begin_calibration"), True),
+                                  button("退出预览", lambda: window.call("finish_calibration"))))
+        self.preview_box = W.QGroupBox("模型专用预览 · q（°）")
+        self.preview_layout = W.QGridLayout(self.preview_box)
+        self.preview = []
+        self.layout.addWidget(self.preview_box)
+        self.layout.addLayout(row(button("采集第一参考姿态", lambda: window.group_call("capture_mapping", False)),
+                                  button("采集第二点／补齐各轴", lambda: window.group_call("capture_mapping", True))))
+        self.mapping = label("等待开始标定")
+        self.layout.addWidget(self.mapping)
+        self.table = W.QTableWidget(7, 6)
+        self.table.setHorizontalHeaderLabels(["电机轴", "反馈 °", "方向 ±1", "倍率", "电机下限 °", "电机上限 °"])
+        self.table.horizontalHeader().setSectionResizeMode(W.QHeaderView.ResizeMode.Stretch)
+        self.table.setMinimumHeight(265)
+        self.edits = []
+        for i in range(7):
+            self.table.setItem(i, 0, W.QTableWidgetItem(f"J{i+1}"))
+            self.table.setItem(i, 1, W.QTableWidgetItem("—"))
+            self.edits.append([])
+            for k, value in enumerate(("1", "1", "", "")):
+                box = W.QLineEdit(value)
+                self.table.setCellWidget(i, k+2, box)
+                self.edits[i].append(box)
+        self.layout.addWidget(self.table)
+        self.layout.addLayout(row(button("采集所选轴下限", lambda: self.capture_limit(2)),
+                                  button("采集所选轴上限", lambda: self.capture_limit(3)),
+                                  button("载入旧限位与倍率", self.seed_legacy)))
+        self.margin = W.QLineEdit()
+        self.margin.setPlaceholderText("填写一项或七项，如按轴填写时用逗号分隔")
+        self.use_measured = W.QCheckBox("采用两点实测方向和倍率")
+        self.layout.addLayout(row(label("关节制动余量 °"), self.margin))
+        self.layout.addWidget(self.use_measured)
+        self.layout.addLayout(row(button("保存完整标定", self.save, True),
+                                  button("一键更新软件零位", self.fast)))
+        self.finish()
+        self.was_preview = False
+
+    def bind(self, view, group):
+        while self.preview_layout.count():
+            self.preview_layout.takeAt(0).widget().deleteLater()
+        self.preview = []
+        for i, joint in enumerate(view.scene.axes[group]):
+            widget = spin(np.rad2deg(joint.lower), np.rad2deg(joint.upper),
+                          np.rad2deg(view.qpos[joint.qpos]), 3, .25)
+            slider = W.QSlider(C.Qt.Orientation.Horizontal)
+            slider.setRange(0, 10000)
+            low, high = np.rad2deg([joint.lower, joint.upper])
+            slider.valueChanged.connect(lambda t, w=widget, lo=low, hi=high:
+                                        w.setValue(lo+(hi-lo)*t/10000))
+            widget.valueChanged.connect(self.adjust)
+            widget.valueChanged.connect(lambda v, s=slider, lo=low, hi=high:
+                                        self.sync_slider(s, v, lo, hi))
+            self.preview.append((widget, slider))
+            self.preview_layout.addWidget(label(joint.key), i, 0)
+            self.preview_layout.addWidget(slider, i, 1)
+            self.preview_layout.addWidget(widget, i, 2)
+        self.was_preview = False
+
+    @staticmethod
+    def sync_slider(slider, value, lower, upper):
+        with silent(slider):
+            slider.setValue(round((value-lower)/(upper-lower)*10000))
+
+    def refresh(self, view, group):
+        arm = view.arms[group]
+        active = view.preview_group == group
+        self.preview_box.setEnabled(active)
+        if active and not self.was_preview:
+            for (widget, slider), joint in zip(self.preview, view.scene.axes[group]):
+                with silent(widget):
+                    widget.setValue(np.rad2deg(view.qpos[joint.qpos]))
+                self.sync_slider(slider, widget.value(), np.rad2deg(joint.lower), np.rad2deg(joint.upper))
+            current = arm.calibration
+            if current:
+                for i, values in enumerate(zip(current.direction, current.ratio, current.motor_min,
+                                               current.motor_max)):
+                    for edit, value in zip(self.edits[i], values):
+                        edit.setText(f"{value:.6g}")
+                self.margin.setText(", ".join(f"{angle:.6g}" for angle in np.rad2deg(current.margin)))
+        self.was_preview = active
+        for i in range(7):
+            state = arm.raw[i] if i < len(arm.raw) else None
+            text = f"{state.position_deg:.2f}" if state else "—"
+            self.table.item(i, 1).setText(text)
+
+    def adjust(self):
+        self.window.group_call("adjust_preview", [widget.value() for widget, _ in self.preview],
+                               latest=("preview", self.window.group))
+
+    def capture_limit(self, column):
+        i = self.table.currentRow()
+        if i >= 0:
+            self.window.call("capture_limit", self.window.group, i, ui_column=column)
+        else:
+            self.window.notice("请先在表格选择对应的电机轴")
+
+    def seed_legacy(self):
+        path = choose_file(self, "选择旧标定 JSON", "JSON (*.json)", ROOT / "legacy")
+        if not path:
+            return
+        group = self.window.group
+        selectable = ("left", "right") if group == "arm" else (group,)
+        side, ok = W.QInputDialog.getItem(self, "来源臂", "选择旧标定所在侧", selectable, editable=False)
+        if ok:
+            try:
+                _, direction, ratio, lo, hi = legacy_seed(path, side, [0.]*7)
+            except (KeyError, OSError, ValueError, TypeError) as error:
+                self.window.notice(str(error))
+                return
+            for i, values in enumerate(zip(direction, ratio,
+                                            lo if lo is not None else [None]*7,
+                                            hi if hi is not None else [None]*7)):
+                for edit, value in zip(self.edits[i], values):
+                    edit.setText(f"{value:.6g}" if value is not None and np.isfinite(value) else "")
+            self.mapping.setText("已导入旧行程与倍率，请重新采集第一点并核验零位")
+
+    def save(self):
+        try:
+            values = [[float(edit.text()) if edit.text().strip() else np.nan for edit in edits]
+                      for edits in self.edits]
+            margin = [float(v) for v in self.margin.text().replace("，", ",").split(",")]
+            if len(margin) == 1:
+                margin *= 7
+            if len(margin) != 7:
+                raise ValueError()
+        except ValueError:
+            self.window.notice("方向、倍率、行程和余量需填写数值，余量填写一项或七项")
+            return
+        self.window.group_call("save_calibration", *np.array(values).T, margin,
+                               use_measured=self.use_measured.isChecked())
+
+    def fast(self):
+        if confirm(self, "确认实体臂已失能并静止在原标定参考姿态。将记录当前电机角作为软件零位。"):
+            self.window.group_call("save_calibration", (), (), (), (), (), fast=True)
+
+    def mapping_result(self, second, values):
+        text = ", ".join("—" if not np.isfinite(v) else f"{v:.3f}" for v in values)
+        self.mapping.setText(("已采集方向×倍率  " if second else "已锁定电机参考角  ") + text)
+
+
+class MonitorPage(Page):
+    def __init__(self, window):
+        super().__init__("运动数据监测", "曲线、误差和导出共用同一控制会话的数据。硬件加速度由反馈速度差分估计。")
+        self.window = window
+        self.axes = W.QComboBox()
+        self.quantity = W.QComboBox()
+        self.plots = {
+            "角度（°）": ("goal_rad", "ref_rad", "actual_rad"),
+            "速度（rad/s）": ("ref_rad_s", "actual_rad_s"),
+            "加速度（rad/s²）": ("ref_rad_s2", "actual_accel_rad_s2"),
+            "参考−实际（°）": ("error_rad",),
+            "力矩（N·m）": ("torque_nm",),
+            "温度（°C）": ("mos_c", "coil_c"),
+            "通信观测年龄（s）": ("feedback_age_s",),
+            "策略输出": ("action_raw",),
+        }
+        self.quantity.addItems(self.plots)
+        self.stats = label()
+        self.layout.addLayout(row(self.axes, self.quantity, button("导出 CSV / JSON", self.export)))
+        self.plot = pg.PlotWidget(background="#ffffff")
+        self.plot.setMinimumHeight(330)
+        self.plot.setLabel("bottom", "距最新样本", units="s")
+        self.plot.showGrid(x=True, y=True, alpha=.22)
+        self.legend = self.plot.addLegend()
+        self.layout.addWidget(self.plot)
+        self.layout.addWidget(self.stats)
+        self.finish()
+
+    def bind(self, view, group):
+        choices(self.axes, [(j.key, j.key) for j in view.scene.axes[group]])
+        self.axes.addItem("多轴实际角度", "*")
+
+    def refresh(self, view, group):
+        qty, key = self.quantity.currentText(), item_value(self.axes)
+        if not key:
+            return
+        colors = ("#6b66e8", "#d07132", "#007c8d", "#008d57", "#9d3e84", "#516481", "#b33d57", "#5a5088")
+        self.plot.clear()
+        sources = {}
+        arm = view.arms[group]
+        if key == "*":
+            for i, joint in enumerate(view.scene.axes[group]):
+                sources[joint.key] = (self.window.history.get(view.session, group, joint.key),
+                                      "actual_rad", arm.q0[i], True)
+        else:
+            data = self.window.history.get(view.session, group, key)
+            base = arm.q0[arm.keys.index(key)] if key in arm.keys else 0.
+            for column in self.plots[qty]:
+                sources[column] = (data, column, base if qty == "角度（°）" else 0., "°" in qty and "C" not in qty)
+        for i, (name, (data, column, zero, angle)) in enumerate(sources.items()):
+            if not data:
+                continue
+            t = np.array([r["t_s"] for r in data])
+            values = np.array([r[column] if r[column] is not None else np.nan for r in data])
+            if angle:
+                values = np.rad2deg(values-zero)
+            self.plot.plot(t-t[-1], values, pen=pg.mkPen(colors[i % len(colors)], width=1.8),
+                           name=name, connect="finite")
+        data = self.window.history.get(view.session, group, key)
+        good = np.array([r["error_rad"] for r in data if r["valid"] and np.isfinite(r["error_rad"])])
+        age = [r["feedback_t_s"] for r in data if r["feedback_t_s"] is not None]
+        hz = (len(set(age))-1)/(max(age)-min(age)) if len(set(age)) > 1 else None
+        metrics = f"RMSE {np.rad2deg(np.sqrt(np.mean(good**2))):.3f}° · 最大误差 {np.rad2deg(max(abs(good))):.3f}°" if len(good) else "缺少有效样本"
+        self.stats.setText(metrics + (f" · 可见反馈约 {hz:.1f} Hz" if hz else ""))
+
+    def export(self):
+        path = choose_file(self, "导出当前会话", "CSV (*.csv);;JSON (*.json)",
+                           "arm-telemetry.csv", save=True)
+        if path:
+            self.window.call("export", path)
+
+
+class ModelPage(Page):
+    def __init__(self, window):
+        super().__init__("模型与场景", "导入后先检查关节、执行器和 TCP，再加载。版本切换会结束所有任务。")
+        self.window = window
+        self.models = W.QComboBox()
+        self.report = label()
+        self.compatibility_report = label()
+        self.compatibility_request = 0
+        self.layout.addLayout(row(self.models, button("刷新", self.archives),
+                                  button("导入 MJCF / URDF", self.register)))
+        self.layout.addLayout(row(button("预览选中模型", self.preview),
+                                  button("兼容性检查", self.compatibility),
+                                  button("结束预览", window.clear_model_preview),
+                                  button("加载场景", self.load, True)))
+        self.models.currentIndexChanged.connect(self.clear_compatibility)
+        self.layout.addWidget(self.compatibility_report)
+        self.layout.addWidget(self.report)
+        self.joint_editor = JointEditor(self)
+        self.layout.addWidget(self.joint_editor)
+        self.component_editor = AssemblyEditor(self)
+        self.layout.addWidget(self.component_editor)
+        self.tcp_source = None
+        self.tcp_request = 0
+        self.tcp_group, self.tcp_anchor = W.QComboBox(), W.QComboBox()
+        self.tcp_id = W.QLineEdit("tool")
+        self.tcp_id.setPlaceholderText("TCP ID")
+        self.tcp_group.activated.connect(self.tcp_anchors)
+        self.tcp_xyz = [spin(-20, 20, decimals=4, step=.001) for _ in range(3)]
+        self.tcp_rpy = [spin(-360, 360, decimals=2, step=1.) for _ in range(3)]
+        self.tcp_default = W.QCheckBox("设为本组默认 TCP")
+        tools = W.QGroupBox("固定 TCP 草案")
+        tcp_layout = W.QVBoxLayout(tools)
+        tcp_layout.addWidget(label("在当前模型或预览模型选锚点。编辑局部 XYZ / RPY，预览后可在三维视口拖动。"))
+        tcp_layout.addLayout(row(self.tcp_group, self.tcp_anchor, self.tcp_id))
+        tcp_layout.addLayout(row(label("XYZ（m）"), *self.tcp_xyz))
+        tcp_layout.addLayout(row(label("RPY（°）"), *self.tcp_rpy))
+        tcp_layout.addWidget(self.tcp_default)
+        tcp_layout.addLayout(row(button("预览 TCP", self.preview_tcp), button("恢复零偏移", self.reset_tcp),
+                                 button("取消草案", self.cancel_tcp), button("另存模型版本", self.save_tcp)))
+        self.layout.addWidget(tools)
+        frames = W.QGroupBox("运行坐标关系")
+        frame_layout = W.QVBoxLayout(frames)
+        self.frame_a, self.frame_b = W.QComboBox(), W.QComboBox()
+        self.frame_a.setMinimumContentsLength(15)
+        self.frame_b.setMinimumContentsLength(15)
+        self.frame_names = ()
+        self.frame_request = 0
+        self.historical_frames = None
+        self.frame_time = W.QLineEdit()
+        self.frame_time.setPlaceholderText("采样时刻（单调时钟 s）")
+        self.frame_sample = label()
+        self.relation = label()
+        frame_layout.addLayout(row(label("参考系"), self.frame_a, label("部件"), self.frame_b))
+        frame_layout.addLayout(row(self.frame_time, button("取当前时刻", self.copy_frame_time),
+                                   button("查历史", self.query_frame_time), button("实时", self.live_frames)))
+        frame_layout.addWidget(self.frame_sample)
+        frame_layout.addWidget(self.relation)
+        self.layout.addWidget(frames)
+        self.assembly = W.QPlainTextEdit()
+        self.assembly.setMaximumHeight(190)
+        self.assembly.setPlainText(
+            "torso: true\narms:\n"
+            "  left: {variant: arm4_final_gripper, xyz_m: [0, 0.16, 0], quaternion_wxyz: [0.7071067812, -0.7071067812, 0, 0]}\n"
+            "  right: {variant: arm4_final_gripper, xyz_m: [0, -0.16, 0], quaternion_wxyz: [0.7071067812, 0.7071067812, 0, 0]}\n")
+        self.layout.addWidget(label("双臂装配预设 · 安装偏移相对躯干原点（m），四元数顺序 wxyz"))
+        self.layout.addWidget(self.assembly)
+        self.layout.addLayout(row(button("验证并另存装配", self.save),
+                                  button("保存工作空间", window.save_workspace)))
+        self.layout.addLayout(row(button("导入版本包", self.import_bundle),
+                                  button("导出版本包", self.export_bundle),
+                                  button("归档版本", self.retire)))
+        self.finish()
+        self.archives()
+
+    def archives(self):
+        available = [("双臂 · arm4 final gripper", "dual"), *[(key, key) for key in VARIANTS]]
+        for kind, prefix in (("models", "model:"), ("scenes", "scene:")):
+            available.extend((ref, prefix+ref) for ref in self.window.archive.list(kind))
+        choices(self.models, available, item_value(self.models))
+        self.component_editor.refresh_assets()
+
+    def bind(self, view, group):
+        self.archives()
+        with silent(self.models):
+            select_value(self.models, view.scene.name)
+        self.inspect(view.scene)
+        if self.historical_frames and self.historical_frames.session != view.session:
+            self.live_frames()
+
+    def inspect(self, scene):
+        self.joint_editor.inspect(scene)
+        rows = []
+        for j in scene.registry.joints:
+            if j.actuator < 0:
+                rows.append(f"{j.key} 关节类型 {j.joint_type} · 无已识别的位置执行器")
+            else:
+                rows.append(f"{j.key}  qpos={j.qpos}  qvel={j.dof}  actuator={j.actuator}  gear={j.gear:g}")
+        self.report.setText(f"{scene.name}  ·  {len(scene.registry.joints)} 个关节\n" +
+                            "\n".join(rows))
+        group = item_value(self.tcp_group)
+        self.tcp_source = scene
+        choices(self.tcp_group, [(GROUP_LABELS.get(g, g), g) for g in scene.groups],
+                group or self.window.group)
+        self.tcp_anchors()
+
+    def tcp_anchors(self):
+        group = item_value(self.tcp_group)
+        names = self.tcp_source.tcp_candidates(group) if self.tcp_source else ()
+        selected = item_value(self.tcp_anchor)
+        if selected not in names and self.tcp_source and group:
+            selected = next((key for key in self.tcp_source.tcps[group] if key in names), None)
+        choices(self.tcp_anchor, [(key, key) for key in names], selected)
+
+    def refresh(self, view, group):
+        frames = self.historical_frames or view.frames
+        names = tuple(frames.transforms) if frames else ()
+        if self.frame_names != names:
+            default = view.arms[group].tcp_key
+            choices(self.frame_a, [(key, key) for key in names], item_value(self.frame_a, "world"))
+            choices(self.frame_b, [(key, key) for key in names], item_value(self.frame_b, default))
+            self.frame_names = names
+        if frames is None:
+            self.frame_sample.clear()
+            self.relation.setText("无新鲜反馈坐标")
+            return
+        mode = "历史" if self.historical_frames else "实时"
+        self.frame_sample.setText(f"{mode}采样 {frames.timestamp:.9f} s")
+        a, b = item_value(self.frame_a), item_value(self.frame_b)
+        if a is not None and b is not None:
+            pose = frames.lookup(a, b, session=view.session)
+            quat = Rotation.from_matrix(pose[:3, :3]).as_quat()[[3, 0, 1, 2]]
+            fmt = lambda values: ", ".join(f"{v:+.4f}" for v in values)
+            self.relation.setText(f"XYZ {fmt(pose[:3, 3])} m\n四元数 wxyz {fmt(quat)}\n"
+                                  f"部件局部 +Z {fmt(pose[:3, 2])}")
+
+    def copy_frame_time(self):
+        frames = self.window.worker.view.frames
+        if frames is not None:
+            self.frame_time.setText(f"{frames.timestamp:.9f}")
+        else:
+            self.window.notice("当前没有有效坐标采样")
+
+    def query_frame_time(self):
+        try:
+            timestamp = float(self.frame_time.text())
+        except ValueError:
+            self.window.notice("输入采样时刻的秒数")
+            return
+        self.live_frames()
+        self.window.call("frames_at", self.window.worker.view.session, timestamp, self.frame_request)
+
+    def live_frames(self):
+        self.frame_request += 1
+        self.historical_frames = None
+
+    def tcp_entry(self):
+        scene, group, anchor = self.tcp_source, item_value(self.tcp_group), item_value(self.tcp_anchor)
+        if scene is None or not group or not anchor:
+            self.window.notice("请先加载或预览模型，再选择 TCP 锚点")
+            return None
+        xyzw = Rotation.from_euler("xyz", [box.value() for box in self.tcp_rpy], degrees=True).as_quat()
+        return {"group": group, "id": self.tcp_id.text().strip(), "anchor": anchor,
+                "xyz_m": [box.value() for box in self.tcp_xyz],
+                "quaternion_wxyz": xyzw[[3, 0, 1, 2]].tolist(), "default": self.tcp_default.isChecked()}
+
+    def preview_tcp(self):
+        entry = self.tcp_entry()
+        if entry:
+            self.tcp_request += 1
+            self.window.call("preview_tcp", self.tcp_source.name, entry, self.tcp_request)
+
+    def reset_tcp(self):
+        for box in self.tcp_xyz+self.tcp_rpy:
+            box.setValue(0.)
+
+    def cancel_tcp(self):
+        self.reset_tcp()
+        self.tcp_default.setChecked(False)
+        self.window.clear_model_preview()
+
+    def update_tcp_gizmo(self, identity, pose):
+        entry = self.tcp_entry()
+        if not entry or identity != (entry["group"], f'site:workbench_tcp_{entry["group"]}_{entry["id"]}',
+                                      entry["anchor"]):
+            self.window.notice("草案已更改，请重新预览再拖动")
+            return
+        rotation = Rotation.from_matrix(pose[:3, :3]).as_euler("xyz", degrees=True)
+        for box, value in zip(self.tcp_xyz+self.tcp_rpy, (*pose[:3, 3], *rotation)):
+            box.setValue(float(value))
+        self.preview_tcp()
+
+    def save_tcp(self):
+        entry = self.tcp_entry()
+        if entry is None:
+            return
+        name, ok = W.QInputDialog.getText(self, "保存 TCP 模型", "模型 ID（字母、数字）")
+        if ok and name:
+            self.window.call("save_tcp", self.tcp_source.name, name, entry)
+
+    def register(self):
+        path = choose_file(self, "选择模型入口和同目录资源", "模型 (*.xml *.urdf)")
+        if path:
+            self.window.call("import_model", path)
+
+    def preview(self):
+        self.tcp_request += 1
+        self.window.call("preview_model", item_value(self.models, "dual"), self.tcp_request)
+
+    def clear_compatibility(self, *_):
+        self.compatibility_request += 1
+        self.compatibility_report.clear()
+
+    def compatibility(self):
+        self.clear_compatibility()
+        self.compatibility_report.setText("正在检查所选版本")
+        self.window.call("compatibility", item_value(self.models, "dual"), self.compatibility_request)
+
+    def show_compatibility(self, findings):
+        labels = {"compatible": "兼容", "needs_validation": "需核验", "incompatible": "不兼容", "missing": "缺失"}
+        self.compatibility_report.setText("\n".join(
+            f"{f.layer} · {f.feature} · {labels[f.status]} · {f.reason}" + (f"。{f.action}" if f.action else "")
+            for f in findings))
+
+    def load(self):
+        self.window.clear_model_preview()
+        self.window.call("switch", item_value(self.models, "dual"), self.window.worker.view.mode)
+
+    def import_bundle(self):
+        path = choose_file(self, "导入版本包", "Archive (*.zip)")
+        if path:
+            self.window.call("import_archive", path)
+
+    def version_picker(self):
+        pairs = {f"{kind}/{ref}": (kind, ref) for kind in sorted(self.window.archive.KINDS)
+                 for ref in self.window.archive.list(kind)}
+        chosen, ok = W.QInputDialog.getItem(self, "选择版本", "档案", list(pairs), editable=False)
+        return pairs[chosen] if ok and chosen else None
+
+    def export_bundle(self):
+        entry = self.version_picker()
+        if entry:
+            path = choose_file(self, "导出版本包", "Archive (*.zip)", "arm-profile.zip", save=True)
+            if path:
+                self.window.call("bundle_archive", *entry, path)
+
+    def retire(self):
+        entry = self.version_picker()
+        if entry and confirm(self, "确认将该版本移入本机备份目录？"):
+            self.window.call("retire_archive", *entry)
+
+    def save(self):
+        import yaml
+        name, ok = W.QInputDialog.getText(self, "保存装配", "场景 ID（字母、数字）")
+        if not ok or not name:
+            return
+        try:
+            configuration = yaml.safe_load(self.assembly.toPlainText())
+        except yaml.YAMLError as error:
+            self.window.notice(str(error))
+            return
+        self.window.call("save_scene", name, configuration)
+
+
+class FrameImage(W.QLabel):
+    roi = C.Signal(object)
+    began = C.Signal()
+
+    def __init__(self, caption):
+        super().__init__(caption)
+        self.setAccessibleName(caption)
+        self.setAlignment(C.Qt.AlignmentFlag.AlignCenter)
+        self.setMinimumSize(230, 150)
+        self.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Ignored)
+        self.start, self.original = None, None
+        self.band = W.QRubberBand(W.QRubberBand.Shape.Rectangle, self)
+
+    def set_frame(self, rgb, tracks):
+        rgb = np.ascontiguousarray(rgb)
+        height, width = rgb.shape[:2]
+        self.original = (width, height)
+        image = G.QImage(rgb.data, width, height, 3*width, G.QImage.Format.Format_RGB888)
+        canvas = G.QPixmap.fromImage(image)
+        brush = G.QPainter(canvas)
+        try:
+            brush.setPen(G.QPen(G.QColor("#f9d85b"), 2))
+            for track in tracks:
+                x, y, x2, y2 = track["bbox_xyxy_px"]
+                brush.drawRect(C.QRectF(x, y, x2-x, y2-y))
+                brush.drawText(C.QPointF(x+2, max(12., y-4)), str(track["track_id"]))
+        finally:
+            brush.end()
+        self.setPixmap(canvas.scaled(self.size(), C.Qt.AspectRatioMode.KeepAspectRatio,
+                                     C.Qt.TransformationMode.SmoothTransformation))
+
+    def mousePressEvent(self, event):
+        if self.original is not None and event.button() == C.Qt.MouseButton.LeftButton:
+            self.start = event.position().toPoint()
+            self.began.emit()
+            self.band.setGeometry(C.QRect(self.start, self.start))
+            self.band.show()
+
+    def mouseMoveEvent(self, event):
+        if self.start is not None:
+            self.band.setGeometry(C.QRect(self.start, event.position().toPoint()).normalized())
+
+    def mouseReleaseEvent(self, event):
+        if self.start is None or event.button() != C.Qt.MouseButton.LeftButton:
+            return
+        region = C.QRect(self.start, event.position().toPoint()).normalized()
+        self.band.hide()
+        self.start = None
+        px = self.pixmap()
+        f = self.original[0]/px.width()
+        dx, dy = (self.width()-px.width())/2, (self.height()-px.height())/2
+        if region.width() > 3 and region.height() > 3:
+            self.roi.emit(((region.x()-dx)*f, (region.y()-dy)*f, region.width()*f, region.height()*f))
+
+    def reset(self):
+        self.start = self.original = None
+        self.band.hide()
+        self.setText(self.accessibleName())
+
+
+class VisionPage(Page):
+    def __init__(self, window):
+        super().__init__("视觉感知", "启动仿真双目，等左右画面出现黄色检测框。"
+                         "按住鼠标左键，在任一画面拖框圈住目标后松开，再在另一画面框选同一物体。"
+                         "第一次按下会冻结双目画面，匹配成功后自动恢复。选错时点「清除目标」后重选。")
+        self.window, self.stereo, self.selected = window, None, [None, None]
+        self.frame, self.last_packet = -1, None
+        self.frozen = None
+        self.message = label("尚未启动")
+        self.layout.addLayout(row(button("启动仿真双目", self.start, True),
+                                  button("暂停／恢复", self.pause), button("清除目标", self.clear),
+                                  button("关闭双目", self.stop), button("导出定位评估", self.export)))
+        self.left, self.right = FrameImage("左目 RGB"), FrameImage("右目 RGB")
+        for i, image in enumerate((self.left, self.right)):
+            image.roi.connect(lambda roi, k=i: self.select(k, roi))
+            image.began.connect(self.freeze)
+        self.layout.addLayout(row(self.left, self.right))
+        self.layout.addWidget(self.message)
+        self.finish()
+        self.publish_group = None
+
+    def start(self):
+        from .vision import Stereo
+        if self.window.worker.view.mode != "simulation":
+            self.window.notice("此入口提供仿真双目，实机无标定相机输入")
+            return
+        if self.stereo is None:
+            self.stereo = Stereo()
+            self.publish_group = self.window.group
+
+    def stop(self):
+        if self.stereo:
+            self.stereo.close()
+            self.stereo = None
+        self.frame, self.last_packet = -1, None
+        self.frozen = None
+        self.selected = [None, None]
+        for image in (self.left, self.right):
+            image.reset()
+        self.message.setText("双目已关闭")
+
+    def freeze(self):
+        if self.stereo and self.frame >= 0 and self.frozen is None:
+            self.stereo.paused = True
+            self.frozen = self.frame
+
+    def select(self, index, roi):
+        if not self.stereo or self.frozen is None:
+            return
+        self.selected[index] = roi
+        if all(self.selected):
+            self.stereo.selection = (*self.selected, self.frozen)
+            self.selected = [None, None]
+            self.frozen = None
+
+    def pause(self):
+        if self.stereo:
+            self.selected = [None, None]
+            self.frozen = None
+            self.stereo.paused = not self.stereo.paused
+
+    def clear(self):
+        if self.stereo:
+            self.stereo.clear = True
+            self.stereo.paused = False
+            self.selected = [None, None]
+            self.frozen = None
+
+    def export(self):
+        if not self.stereo:
+            self.window.notice("先启动双目并定位目标")
+            return
+        folder = W.QFileDialog.getExistingDirectory(self, "选择视觉评估保存目录", str(ROOT))
+        if folder:
+            try:
+                self.window.notice(f"已保存 {self.stereo.export(folder)}")
+            except (OSError, ValueError) as error:
+                self.window.notice(error)
+
+    def bind(self, view, group):
+        if self.stereo:
+            if view.mode != "simulation":
+                self.stop()
+            elif group != self.publish_group:
+                self.publish_group, self.last_packet = group, None
+
+    def refresh(self, view, group, *, draw=True):
+        if not self.stereo:
+            return
+        stereo = self.stereo
+        stereo.qpos = view.qpos if view.scene.name == "dual" else None
+        sample = stereo.view
+        if sample.frame != self.last_packet and sample.packet:
+            self.last_packet = sample.frame
+            self.window.call("publish_stereo", group, sample.packet, view.session,
+                             latest=("stereo", group))
+        if not draw:
+            return
+        packet = sample.packet
+        xyz = packet.get("position_world_m") if packet else None
+        text = {
+            "WAIT_SELECTION": "等待框选",
+            "NO_UNAMBIGUOUS_PAIR": "未匹配到同一物体，请清除目标后重新框选左右检测框",
+            "STALE_FRAME": "图像已过期，请清除目标后等新画面再框选",
+        }.get(sample.status, sample.status)
+        if xyz is not None:
+            text += " · XYZ (m) " + ", ".join(f"{x:.4f}" for x in xyz)
+        if self.frozen is not None:
+            remaining = "右目" if self.selected[0] else "左目" if self.selected[1] else None
+            text = f"画面已冻结，请在{remaining}框选同一物体" if remaining else "画面已冻结，拖出选框后松开左键"
+        if sample.error_m is not None:
+            text += f" · 仿真真值评估 {sample.error_m*1000:.1f} mm"
+        self.message.setText(text)
+        if sample.images and sample.frame != self.frame and self.frozen is None:
+            for image, rgb, tracks in zip((self.left, self.right), sample.images, sample.rows):
+                image.set_frame(rgb, tracks)
+            self.frame = sample.frame

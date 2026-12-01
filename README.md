@@ -26,6 +26,13 @@
 
 ## 1. 系统运行与启动方式
 
+### Control Arm 工作台
+
+工作台的界面、算法、状态与执行文件按功能列在 [Control Arm 数据流与实现](control-arm/README.md#数据流与实现)。鼠标按键、PSO 开始及双目框选顺序见 [PSO 目标球与双目框选](control-arm/README.md#pso-目标球与双目框选)。
+
+菜单 **3** 打开左右 RGB。等待黄色检测框，在两幅图上分别用鼠标左键拖框选中同一物体，成功后显示世界坐标。可在空间页显式选择该目标来源。 [control-arm/control_arm/pages.py:927](control-arm/control_arm/pages.py#L927)
+
+
 项目统一基于 **Anaconda `t88`** Python 环境（解释器路径：`D:\software\Anaconda\envs\t88\python.exe`）运行，支持在 PowerShell 或终端中直接执行：
 
 ### 方式一：启动控制与仿真总成（3D 物理视窗 + 2D 悬浮控制面板）
@@ -252,6 +259,21 @@ $$\omega_{n,i} = \sqrt{\frac{K_{p,i}}{I_{i,\text{eff}}}}, \quad \zeta_i = \frac{
 ---
 
 ### 4.4 粒子群全局寻优逆运动学 (PSO-IK) 与限位全约束机制
+
+#### Control Arm 工作台 PSO 点位和位姿
+
+双臂跟踪迁自 `ttt`。求解以当前实测或仿真关节角 $q_0$ 为起点，由独立 MuJoCo 状态计算完整场景的 FK。位置任务以 $e=p^*-p_T$ 和平移雅可比做 4 步阻尼最小二乘暖启动，$\Delta q=J^\top(JJ^\top+0.025^2I)^{-1}e$，每轴增量先裁剪至 ±0.20 rad，再乘自适应增益。位姿任务把旋转向量和角雅可比乘 0.15 m/rad 后叠加到方程。种群保留 $q_0$ 与暖启动解，围绕暖启动做标准差 $0.065g$ rad 的局部高斯采样，其中 $g$ 是步长增益。每第 10 次重试将一半粒子用于限位内均匀探索。惯性权重从 0.9 向 0.4 线性递减，认知和社会系数均为 2。粒子搜索步长上限是关节行程的 20% 乘 $g$，候选角始终在有效限位内。[ttt/dual_arm_control.py:124](ttt/dual_arm_control.py#L124) · [control-arm/control_arm/backend/dual_arm_control.py:79](control-arm/control_arm/backend/dual_arm_control.py#L79) · [control-arm/control_arm/backend/trajectory_controller.py:120](control-arm/control_arm/backend/trajectory_controller.py#L120)
+
+适应度按 $d=\|p_T-p^*\|$、$s=\min(d/0.008,1)$ 连续定义。$\theta$ 是 SO(3) 角误差，位置任务取零。
+
+$$
+d-0.010e^{-d^2/(2\cdot0.020^2)}
+-0.006e^{-d^2/(2\cdot0.008^2)}
+-0.004(1-3s^2+2s^3)+0.006\|q-q_0\|+0.12\theta .
+$$
+
+线性远场、20/8 mm 高斯和 8 mm 内的终端势阱保留来自 `ttt` 的连续定义。误差高于 2 mm 且改善不足 0.2 mm，或连续关节增量内积小于 $-10^{-4}\,\mathrm{rad}^2$，都计为一次平台或震荡，累计连续五轮后 `AdaptiveLRScheduler` 将增益乘 0.7，最低 0.35，并记录触发原因。目标较上次提交移动超过 10 mm 或姿态目标变化时重置调度器。搜索目标为 2 mm，工作台接受门限为 8 mm 和可选姿态 5°。候选通过后，控制循环调用五次规划和场景碰撞检查。运动中若目标换版，控制循环撤销旧轨迹，等待所选轴速度不高于 0.08 rad/s，再解最新目标。实际到达要求 TCP 在 10 mm、可选姿态 5°、速度 0.07 rad/s 门内连续驻留 0.25 s。[control-arm/control_arm/spatial.py:14](control-arm/control_arm/spatial.py#L14) · [control-arm/control_arm/backend/dual_arm_control.py:137](control-arm/control_arm/backend/dual_arm_control.py#L137) · [control-arm/control_arm/runtime.py:834](control-arm/control_arm/runtime.py#L834)
+
 代码位置：[`ttt/trajectory_controller.py#L35`](ttt/trajectory_controller.py#L35) 及核心求解器 [`ttt/trajectory_controller.py#L98`](ttt/trajectory_controller.py#L98)
 
 #### 1. 非线性优化数学建模
