@@ -450,8 +450,34 @@ class CalibrationPage(Page):
     def __init__(self, window):
         super().__init__("关节标定", "先在硬件页绑定板卡。完整标定需要已失能、受支撑的实体臂和新鲜反馈。预览只驱动三维模型。")
         self.window = window
-        self.layout.addLayout(row(button("进入标定预览", lambda: window.group_call("begin_calibration"), True),
-                                  button("退出预览", lambda: window.call("finish_calibration"))))
+        self.flash_panel = W.QGroupBox("达妙 H7 板卡 Flash 标定")
+        flash = W.QVBoxLayout(self.flash_panel)
+        flash.addWidget(label("先读板卡。支撑实体臂，确认七轴已失能并静止。将实体臂摆到既定自然下垂姿态后，可记录零偏。"
+                              "极性及限位按选中轴修改，收到板卡回读后核对结果。"))
+        self.flash_read = button("读取板卡 Flash", lambda: window.group_call("refresh_board_calibration"))
+        self.flash_capture = button("标定下垂零位", self.capture_hanging)
+        flash.addLayout(row(self.flash_read, self.flash_capture))
+        self.flash_status = label("等待连接并登记 H7 板卡")
+        flash.addWidget(self.flash_status)
+        self.flash_axis = W.QComboBox()
+        self.flash_axis.addItems([f"J{i+1}" for i in range(7)])
+        self.flash_details = label()
+        flash.addLayout(row(self.flash_axis, self.flash_details))
+        self.flash_flip = button("翻转所选轴极性", self.flip_polarity)
+        self.flash_low = spin(-360., 360., decimals=1, step=.1)
+        self.flash_high = spin(-360., 360., decimals=1, step=.1)
+        self.flash_low.setAccessibleName("板端电机角下限")
+        self.flash_high.setAccessibleName("板端电机角上限")
+        self.flash_save = button("写入所选轴软限位", self.write_flash_limits)
+        flash.addLayout(row(self.flash_flip, label("下限 °"), self.flash_low, label("上限 °"),
+                            self.flash_high, self.flash_save))
+        flash.addWidget(label("上下限使用电机角（-360° 至 +360°，间隔大于 5°）。写入失败时先核对反馈并重新读取。"
+                              "内置 arm4 单臂可在硬件页导入板卡下垂标定，核对后确认零位。"))
+        self.flash_report = None
+        self.flash_axis.currentIndexChanged.connect(self.show_flash_axis)
+        self.layout.addWidget(self.flash_panel)
+        self.enter = button("进入标定预览", lambda: window.group_call("begin_calibration"), True)
+        self.layout.addLayout(row(self.enter, button("退出预览", lambda: window.call("finish_calibration"))))
         self.preview_box = W.QGroupBox("模型专用预览 · q（°）")
         self.preview_layout = W.QGridLayout(self.preview_box)
         self.preview = []
@@ -488,6 +514,8 @@ class CalibrationPage(Page):
         self.was_preview = False
 
     def bind(self, view, group):
+        self.flash_report = None
+        self.flash_axis.setCurrentIndex(0)
         while self.preview_layout.count():
             self.preview_layout.takeAt(0).widget().deleteLater()
         self.preview = []
@@ -516,6 +544,20 @@ class CalibrationPage(Page):
     def refresh(self, view, group):
         arm = view.arms[group]
         active = view.preview_group == group
+        ready = view.mode == "hardware" and arm.device and arm.identity and view.preview_group is None
+        board = self.flash_report if arm.flash_busy else arm.board_calibration
+        if self.flash_report != board:
+            self.flash_report = board
+            self.show_flash_axis()
+        editable = bool(ready and board and not arm.flash_busy)
+        self.flash_read.setEnabled(bool(ready and not arm.flash_busy))
+        self.flash_capture.setEnabled(editable)
+        self.flash_flip.setEnabled(editable and board.calibrated)
+        for control in (self.flash_low, self.flash_high, self.flash_save):
+            control.setEnabled(editable)
+        flash_state = ("已标定" if board.calibrated else "板卡尚未标定") if board else "等待板卡 Flash 回读"
+        self.flash_status.setText(f"板卡 {arm.identity or '—'} · {flash_state}\n{arm.status}")
+        self.enter.setEnabled(view.mode == "hardware" and not active and not arm.flash_busy)
         self.preview_box.setEnabled(active)
         if active and not self.was_preview:
             for (widget, slider), joint in zip(self.preview, view.scene.axes[group]):
@@ -534,6 +576,36 @@ class CalibrationPage(Page):
             state = arm.raw[i] if i < len(arm.raw) else None
             text = f"{state.position_deg:.2f}" if state else "—"
             self.table.item(i, 1).setText(text)
+
+    def show_flash_axis(self):
+        board = self.flash_report
+        slot = self.flash_axis.currentIndex()
+        if board:
+            low, high = board.min_deg[slot], board.max_deg[slot]
+            self.flash_details.setText(f"板卡回读  极性 {board.direction[slot]:+d}  零偏 {board.zero_deg[slot]:.2f}°  "
+                                       f"软限位 [{low:.1f}°, {high:.1f}°]")
+            self.flash_low.setValue(low)
+            self.flash_high.setValue(high)
+        else:
+            self.flash_details.setText("极性、零偏、软限位待回读")
+
+    def capture_hanging(self):
+        if confirm(self, "确认实体臂已在既定自然下垂姿态，七轴均已失能并静止。板卡会以当前姿态更新 Flash 零偏。"):
+            self.window.group_call("capture_board_hanging")
+
+    def flip_polarity(self):
+        slot = self.flash_axis.currentIndex()
+        if confirm(self, f"确认 J{slot+1} 的旋转方向需翻转。板卡会将新极性写入 Flash。"):
+            self.window.group_call("flip_board_polarity", slot)
+
+    def write_flash_limits(self):
+        board = self.flash_report
+        slot = self.flash_axis.currentIndex()
+        if board:
+            limits = list(zip(board.min_deg, board.max_deg))
+            limits[slot] = self.flash_low.value(), self.flash_high.value()
+            if confirm(self, f"确认 J{slot+1} 的新范围位于实体臂安全行程内。板卡会写入七轴限位。"):
+                self.window.group_call("save_board_limits", limits)
 
     def adjust(self):
         self.window.group_call("adjust_preview", [widget.value() for widget, _ in self.preview],

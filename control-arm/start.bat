@@ -107,7 +107,7 @@ set "ARM_HARDWARE_SCENE=dual"
 
 :open_hardware
 echo 在硬件页选 COM 和设备档案后连接，先查看七轴反馈；失败请核对底栏和串口状态。
-echo 加载相应标定，静止失能时核对本次零位。标定页可保存行程与软件零位。
+echo 加载相应标定，静止失能时核对本次零位。标定页可读取 H7 Flash、标定下垂零位并写入软限位。
 echo 点击使能才发送使能命令；关节页提交角度或空间页开始跟踪才发送位置参考。
 echo 电机存零须单轴失能、静止并确认；关闭工作台结束本次会话。
 "%ARM_PYTHON%" -m control_arm --scene %ARM_HARDWARE_SCENE% --mode hardware --page hardware %ARM_SMOKE%

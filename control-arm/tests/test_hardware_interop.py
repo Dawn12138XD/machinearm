@@ -6,6 +6,7 @@ from operator import xor
 from pathlib import Path
 from struct import pack, unpack
 import tempfile
+from time import monotonic
 import unittest
 from unittest.mock import patch
 
@@ -35,6 +36,8 @@ class SimulatedPort:
         self.flash = pack("<B7b7f14h", 1, -1, *([1]*6), *([0.]*7), *([-600]*7), *([600]*7))
         self.inject_noise = False
         self.reject = None
+        self.ignore_flash_write = False
+        self.drop_flash_ack = False
         self.closed = False
 
     @staticmethod
@@ -66,11 +69,9 @@ class SimulatedPort:
                 self.rx.extend(self.frame(0x84, payload + self.feedback() + tail))
             else:
                 self.rx.extend(self.frame(0x81, self.feedback()))
-        elif command == 0x19:
-            assert payload == b"\x03"
-            self.rx.extend(self.frame(0x83, self.flash))
-            self.rx.extend(self.frame(0x82, b"\x19\x00"))
-        elif command in (0x02, 0x2A, 0x2B, 0x2C):
+        elif command in (0x18, 0x19):
+            self.flash_command(command, payload)
+        elif command in (0x02, 0x2A, 0x2B, 0x2C, 0x2D):
             result = 4 if command == self.reject else 0
             if not result:
                 if command in (0x02, 0x2B):
@@ -80,8 +81,32 @@ class SimulatedPort:
                     for slot, value in enumerate(angles):
                         if payload[0] & 1 << slot:
                             self.position[slot] = value
+                if command == 0x2D:
+                    self.position[payload[0]] = 0.
             self.rx.extend(self.frame(0x82, bytes([command, result])))
         return len(data)
+
+    def flash_command(self, command, payload):
+        if command == 0x19 and payload == b"\x03":
+            self.rx.extend(self.frame(0x83, self.flash))
+            self.rx.extend(self.frame(0x82, b"\x19\x00"))
+            return
+        result = 1 if command == self.reject else 0
+        if not result and not self.ignore_flash_write:
+            calibrated, *fields = unpack("<B7b7f14h", self.flash)
+            if command == 0x18:
+                interleaved = unpack("<14h", payload)
+                fields[14:] = (*interleaved[::2], *interleaved[1::2])
+            elif payload == b"\x01":
+                calibrated, fields[7:14] = 1, self.position
+            else:
+                assert payload[0] == 2 and len(payload) == 36
+                calibrated, fields[:14] = 1, unpack("<7b7f", payload[1:])
+            self.flash = pack("<B7b7f14h", calibrated, *fields)
+        if command == 0x19:
+            self.rx.extend(self.frame(0x83, self.flash))
+        if not self.drop_flash_ack:
+            self.rx.extend(self.frame(0x82, bytes([command, result])))
 
     @property
     def in_waiting(self):
@@ -114,6 +139,140 @@ class TestHardwareInterop(unittest.TestCase):
         board = self.ports[options["port"]]
         board.serial_options = options
         return board
+
+    def registered_runtime(self):
+        runtime = Runtime("arm4", self.archive)
+        self.addCleanup(runtime.close)
+        runtime.switch("arm4", "hardware")
+        runtime.connect("arm", "COM801")
+        arm = runtime.arms["arm"]
+        self.assertTrue(wait_for(lambda: runtime._board(arm) == "0000002A"))
+        runtime.register_device("arm", "board-flash")
+        self.assertIsNotNone(runtime._board_report(arm))
+        return runtime, arm, self.ports["COM801"]
+
+    def finish_flash(self, runtime, arm):
+        def completed():
+            runtime.tick()
+            return arm.flash_job is None
+        self.assertTrue(wait_for(completed))
+
+    def test_motor_h7_flash_roundtrip_drives_existing_control_arm_limits(self):
+        runtime, arm, board = self.registered_runtime()
+        board.position[0] = 5.
+        self.assertTrue(wait_for(lambda: arm.serial.feedback.states[0].position_deg == 5.))
+        runtime.capture_board_hanging("arm")
+        self.finish_flash(runtime, arm)
+        self.assertEqual(runtime._board_report(arm).zero_deg[0], 5.)
+        ref = runtime.import_board_calibration("arm", 2.)
+        self.assertEqual(arm.calibration.m0[0], 5.)
+        runtime.confirm_hardware("arm")
+
+        limits = [(-60., 60.)]*7
+        limits[0] = (-10.2, 12.3)
+        runtime.save_board_limits("arm", limits)
+        self.finish_flash(runtime, arm)
+        self.assertIn("已收到板卡回读", arm.status)
+        self.assertFalse(arm.confirmed)
+        self.assertEqual(arm.calibration.ref, ref)
+        effective = runtime._board_report(arm)
+        self.assertEqual((effective.min_deg[0], effective.max_deg[0]), limits[0])
+        self.assertEqual(effective.min_deg[1:], (-60.,)*6)
+        # J1's negative direction reverses the mapped limits. Both use the new board bounds.
+        lower, upper, *_ = runtime.limits(arm)
+        np.testing.assert_allclose(np.rad2deg([lower[0], upper[0]]), [-74.3, -55.8])
+        with self.assertRaisesRegex(ValueError, "发送层位置越限"):
+            arm.calibration.encode(np.deg2rad(-75), arm.axes[0], effective)
+        limits[0] = (-75., 20.)
+        runtime.save_board_limits("arm", limits)
+        self.finish_flash(runtime, arm)
+        self.assertGreater(np.rad2deg(runtime.limits(arm)[1][0]), 0.)
+
+        runtime.flip_board_polarity("arm", 0)
+        self.finish_flash(runtime, arm)
+        self.assertEqual(runtime._board_report(arm).direction[0], 1)
+        self.assertIsNone(arm.calibration)
+        with self.assertRaisesRegex(ValueError, "重新导入"):
+            runtime.load_calibration("arm", ref)
+        commands = [(command, payload) for command, payload in board.sent if command in (0x18, 0x19)]
+        self.assertEqual([command for command, _ in commands],
+                         [0x19, 0x19, 0x19, 0x18, 0x19, 0x18, 0x19, 0x19, 0x19])
+        self.assertEqual(commands[1], (0x19, b"\x01"))
+        self.assertEqual(unpack("<14h", commands[3][1]), (-102, 123, *([-600, 600]*6)))
+        self.assertEqual(commands[7], (0x19, b"\x02" + pack("<7b7f", *([1]*7), 5., *([0.]*6))))
+        self.assertFalse(any(command in (0x2A, 0x2B, 0x2D) for command, _ in board.sent))
+
+    def test_flash_rejection_readback_mismatch_disconnect_and_retry(self):
+        runtime, arm, board = self.registered_runtime()
+        archived = runtime.import_board_calibration("arm", 2.)
+        limits = [(-45., 50.)]*7
+        with self.assertRaisesRegex(ValueError, "跨度"):
+            runtime.save_board_limits("arm", [(-2.5, 2.5)]*7)
+        board.enabled[1] = 1
+        self.assertTrue(wait_for(lambda: arm.serial.feedback.states[1].state == 1))
+        with self.assertRaisesRegex(ValueError, "失能"):
+            runtime.save_board_limits("arm", limits)
+        board.enabled[1] = 0
+        self.assertTrue(wait_for(lambda: arm.serial.feedback.states[1].state == 0))
+        board.ages_ms[0] = 500
+        self.assertTrue(wait_for(lambda: arm.serial.feedback.ages[0] == .5))
+        with self.assertRaisesRegex(ValueError, "新鲜"):
+            runtime.save_board_limits("arm", limits)
+        board.ages_ms[0] = 3
+        self.assertTrue(wait_for(lambda: arm.serial.feedback.ages[0] == .003))
+        self.assertFalse(any(command == 0x18 for command, _ in board.sent))
+
+        # A board-side rejection and an ACK with wrong readback both leave control locked.
+        for reject, ignore, message in ((0x18, False, "拒绝"), (None, True, "回读与写入内容不符")):
+            board.reject, board.ignore_flash_write = reject, ignore
+            runtime.save_board_limits("arm", limits)
+            self.finish_flash(runtime, arm)
+            self.assertIn(message, arm.status)
+            self.assertIsNone(runtime._board_report(arm))
+            with self.assertRaisesRegex(ValueError, "重新读取"):
+                runtime.confirm_hardware("arm")
+            self.assertEqual(self.archive.list("calibrations"), [archived])
+            runtime.refresh_board_calibration("arm")
+            self.finish_flash(runtime, arm)
+            self.assertIsNotNone(runtime._board_report(arm))
+            with self.assertRaisesRegex(ValueError, "重试写入"):
+                runtime.confirm_hardware("arm")
+
+        board.ignore_flash_write = False
+        board.drop_flash_ack = True
+        with patch("control_arm.hardware.FLASH_ACK_WAIT", .08):
+            runtime.save_board_limits("arm", limits)
+            self.finish_flash(runtime, arm)
+        self.assertIn("应答", arm.status)
+        self.assertEqual(sum(command == 0x18 for command, _ in board.sent), 3)
+        board.drop_flash_ack = False
+        runtime.refresh_board_calibration("arm")
+        self.finish_flash(runtime, arm)
+        self.assertEqual(runtime._board_report(arm).max_deg, (50.,)*7)
+        device = arm.device
+        runtime.save_board_limits("arm", limits)
+        self.finish_flash(runtime, arm)
+        runtime.disconnect("arm", wait=True)
+        self.assertIsNone(runtime._board_report(arm))
+        runtime.connect("arm", "COM801", device)
+        self.assertTrue(wait_for(lambda: runtime._board_report(arm) is not None))
+        self.assertEqual(runtime._board_report(arm).max_deg, (50.,)*7)
+        runtime.load_calibration("arm", archived)
+        self.assertFalse(arm.confirmed)
+
+    def test_motor_zero_requires_new_hanging_flash_reference_before_import(self):
+        runtime, arm, board = self.registered_runtime()
+        ref = runtime.import_board_calibration("arm", 2.)
+        runtime.hardware_zero("arm", 0)
+        self.assertTrue(wait_for(lambda: (0x2D, b"\x00") in board.sent))
+        self.assertTrue(wait_for(lambda: arm.serial.feedback.valid_group(monotonic())))
+        with self.assertRaisesRegex(ValueError, "重新采集"):
+            runtime.import_board_calibration("arm", 2.)
+        runtime.capture_board_hanging("arm")
+        self.finish_flash(runtime, arm)
+        new = runtime.import_board_calibration("arm", 2.)
+        self.assertNotEqual(new, ref)
+        self.assertEqual(arm.calibration.zero_epoch, runtime._zero_epoch(arm))
 
     def test_read_only_cli_queries_and_pings_through_framed_transport(self):
         board = self.ports["COM801"]

@@ -61,6 +61,40 @@ class TestOperatorFlows(unittest.TestCase):
             T.QTest.qWait(15)
         self.fail(detail())
 
+    def test_calibration_page_writes_motor_h7_flash_and_shows_confirmed_board_values(self):
+        archive = Archive(Path(self.enterContext(TemporaryDirectory())))
+        scene = Scene("arm4", archive)
+        save_arm_profile(archive, scene, "arm", "operator-flash", "0000002A", "COM11")
+        board = SimulatedPort(42)
+        board.position[0] = 5.
+        self.enterContext(patch("serial.Serial", return_value=board))
+        window = Window("arm4", mode="hardware", page="硬件", archive=archive, restore_workspace=False)
+        self.addCleanup(window.close)
+        window.show()
+        hardware = window.pages["硬件"]
+        connect = next(b for b in hardware.findChildren(W.QPushButton) if b.text() == "连接并读取反馈")
+        left_mouse = C.Qt.MouseButton.LeftButton
+        T.QTest.mouseClick(connect, left_mouse)
+        window.open_page("标定")
+        page = window.pages["标定"]
+        self.wait_until(page.flash_read.isEnabled, page.flash_status.text)
+        T.QTest.mouseClick(page.flash_read, left_mouse)
+        self.wait_until(lambda: "读取达妙 Flash已收到板卡回读" in page.flash_status.text(),
+                        page.flash_status.text)
+        with patch("control_arm.pages.confirm", return_value=True):
+            T.QTest.mouseClick(page.flash_capture, left_mouse)
+            self.wait_until(lambda: "零偏 5.00°" in page.flash_details.text(), page.flash_status.text)
+            T.QTest.mouseClick(page.flash_flip, left_mouse)
+            self.wait_until(lambda: "极性 +1" in page.flash_details.text(), page.flash_status.text)
+            page.flash_axis.setCurrentIndex(2)
+            page.flash_low.setValue(-20.5)
+            page.flash_high.setValue(21.2)
+            T.QTest.mouseClick(page.flash_save, left_mouse)
+            self.wait_until(lambda: "[-20.5°, 21.2°]" in page.flash_details.text(), page.flash_status.text)
+        page.flash_axis.setCurrentIndex(0)
+        self.assertIn("[-60.0°, 60.0°]", page.flash_details.text())
+        self.assertIn("七轴板端软限位已收到板卡回读", page.flash_status.text())
+
     def test_existing_single_arm_profile_connects_loads_enables_and_requires_reconfirmation(self):
         archive = Archive(Path(self.enterContext(TemporaryDirectory())))
         scene = Scene("arm4", archive)

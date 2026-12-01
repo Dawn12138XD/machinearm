@@ -1,10 +1,12 @@
 """H7 serial feedback -> age-checked snapshots -> model angles.
 q_ref -> calibration and float32 guards -> latest mailbox -> H7 ACK.
+runtime.py Flash request -> serial owner -> h7.py ACK/readback -> Future.
 
 Calibration: q0 radians, motor angles degrees, speed rad/s, margin radians.
 SerialArm: one owner for each COM port. Feedback is immutable.
 POLL=.04 s, MAX_AGE=.20 s, COMMAND_AGE=.16 s, ACK_WAIT=.14 s.
 """
+from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
 from queue import Empty, Queue
@@ -13,9 +15,11 @@ from time import monotonic
 
 import numpy as np
 
-from .backend.dm_motor_serial import DmMotorSerial, JOINT_COUNT
-from .backend.dm_motor_serial.h7 import (ACK_WAIT, GUARDED_ENABLE, GUARDED_HOLD, GUARDED_POSITION,
-                                         GUARDED_ZERO, MOTOR_POSITION_MAX, QUERY_TIMED, TIMED_STATE,
+from .backend.dm_motor_serial import CommandRejectedError, DmMotorSerial, JOINT_COUNT
+from .backend.dm_motor_serial.h7 import (ACK_WAIT, FLASH_ACK_WAIT, GUARDED_ENABLE, GUARDED_HOLD,
+                                         GUARDED_POSITION, GUARDED_ZERO, MOTOR_POSITION_MAX,
+                                         QUERY_TIMED, SET_SOFT_LIMITS, SOFT_LIMITS_RECORD, TIMED_STATE,
+                                         check_flash_write,
                                          Feedback, FeedbackReader, decode_timed, guarded_payload,
                                          read_board_calibration)
 from .backend.dual_arm_hardware import MotorCalibration
@@ -44,6 +48,7 @@ class Calibration:
     motor_max: tuple
     margin: tuple
     zero_epoch: str | None = None
+    board_reference: str | None = None
 
     @property
     def multiplier(self):
@@ -55,12 +60,20 @@ class Calibration:
     def to_motor(self, q, slot):
         return self.m0[slot] + np.rad2deg((q-self.q0[slot])*self.multiplier[slot])
 
-    def bounds(self, joint):
+    def bounds(self, joint, board=None):
         k = joint.motor
-        lo, hi = sorted(self.to_model(x, k) for x in (self.motor_min[k], self.motor_max[k]))
+        low, high = self.motor_min[k], self.motor_max[k]
+        if board is not None:
+            if self.board_reference is not None:
+                low, high = board.min_deg[k], board.max_deg[k]
+            else:
+                low, high = max(low, board.min_deg[k]), min(high, board.max_deg[k])
+        lo, hi = (self.to_model(x, k) for x in (low, high))
+        if self.direction[k] < 0:
+            lo, hi = hi, lo
         return max(joint.lower, lo+self.margin[k]), min(joint.upper, hi-self.margin[k])
 
-    def check(self, scene, group, device):
+    def check(self, scene, group, device, board=None):
         if (self.device, self.model_ref, self.group, self.joint_sig) != (
                 device, scene.model_ref, group, scene.registry.signature(group)):
             raise ValueError("标定与设备、模型版本或关节顺序不匹配")
@@ -77,14 +90,14 @@ class Calibration:
         if [j.motor for j in axes] != list(range(JOINT_COUNT)):
             raise ValueError("当前模型没有与 H7 相容的七轴映射")
         for j in axes:
-            lo, hi = self.bounds(j)
+            lo, hi = self.bounds(j, board)
             if not lo <= self.q0[j.motor] <= hi or not lo < hi:
                 raise ValueError(f"{j.key} 有效行程为空或软件零位超限")
         return self
 
-    def encode(self, q, joint):
+    def encode(self, q, joint, board=None):
         slot = joint.motor
-        lo, hi = self.bounds(joint)
+        lo, hi = self.bounds(joint, board)
         if not np.isfinite(q) or not lo-1e-8 <= q <= hi+1e-8:
             raise ValueError(f"{joint.key} 发送层位置越限")
         # Nudge by one float if rounding moves a boundary target out of range.
@@ -117,6 +130,7 @@ class SerialArm:
         self.port = port
         self.feedback = None
         self.board_calibration = None
+        self.flash_uncertain = False
         self.status = "正在打开串口"
         self._transport = transport
         self.expected_identity = expected_identity
@@ -158,11 +172,51 @@ class SerialArm:
     def zero(self, slot):
         self.request("zero", (slot,))
 
+    def flash(self, command=None, payload=b"", before=None):
+        future = Future()
+        with self._lock:
+            self._ops.put(("flash", (command, payload, before, future), self._generation))
+        return future
+
+    def _flash(self, link, sample, identified, ticket, request):
+        command, payload, before, future = request
+        try:
+            with self._lock:
+                if self._end.is_set() or ticket != self._generation:
+                    raise ValueError("Flash 操作已取消，请重新读取后重试")
+                if not identified:
+                    raise ValueError("Flash 操作需要身份匹配的 H7 反馈")
+                if command is not None:
+                    if (not sample.valid_group(monotonic()) or any(
+                            s.state != 0 or abs(s.velocity_rad_s) > STILL for s in sample.states)):
+                        raise ValueError("写入 Flash 前须七轴失能、静止并有新鲜反馈")
+                    if self.board_calibration != (sample.identity, before):
+                        raise ValueError("Flash 配置已变化，请重新读取")
+                    if command == SET_SOFT_LIMITS:
+                        limits = SOFT_LIMITS_RECORD.unpack(payload)
+                        if any(not lo/10 <= s.position_deg <= hi/10 for lo, hi, s
+                               in zip(limits[::2], limits[1::2], sample.states, strict=True)):
+                            raise ValueError("当前电机角越出拟写入的 Flash 限位")
+                    self.flash_uncertain = True
+                    self.board_calibration = None
+                    link.send(command, payload)
+            if command is not None:
+                link.wait_for_ack(command, FLASH_ACK_WAIT)
+            report = read_board_calibration(link)
+            if command is not None:
+                check_flash_write(command, payload, before, report, sample)
+            self.board_calibration = (sample.identity, report)
+            if command is not None:
+                self.flash_uncertain = False
+            future.set_result(report)
+        except (OSError, ValueError) as error:
+            future.set_exception(error)
+
     def close(self, wait=False):
         self.stop()
         self._end.set()
         if wait:
-            self._thread.join(2.)
+            self._thread.join(FLASH_ACK_WAIT + 1.)
 
     def _ack(self, link, command, payload, timeout=ACK_WAIT):
         link.send(command, payload)
@@ -180,7 +234,7 @@ class SerialArm:
                         queried_calibration = True
                         try:
                             report = read_board_calibration(link)
-                        except (TimeoutError, ValueError):
+                        except (TimeoutError, ValueError, CommandRejectedError):
                             pass
                         else:
                             self.board_calibration = (sample.identity, report)
@@ -210,7 +264,9 @@ class SerialArm:
                         enable, slots, ticket = self._ops.get_nowait()
                     except Empty:
                         enable, slots, ticket = None, (), None
-                    if ticket == generation:
+                    if enable == "flash":
+                        self._flash(link, sample, identified, ticket, slots)
+                    elif ticket == generation:
                         if enable == "zero":
                             slot = slots[0]
                             if (not identified or not sample.valid(monotonic(), slot)
@@ -222,7 +278,6 @@ class SerialArm:
                                     continue
                                 link.send(GUARDED_ZERO, bytes([slot]))
                             link.wait_for_ack(GUARDED_ZERO, ACK_WAIT)
-                            self.board_calibration = None
                             self.status = "存零请求已应答，请核对电机反馈并重新标定"
                             self._end.wait(.5)
                         elif enable:
