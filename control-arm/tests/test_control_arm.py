@@ -614,12 +614,23 @@ class TestPlatform(unittest.TestCase):
             step(i)
         self.assertGreater(np.max(abs(r.actual(arm)[1])), .08)
         target = start + [.10, .025, 0.]
+        old_curve = arm.curve
         r.edit_ball(r.session, group, xyz=target)
-        step(30)
-        self.assertEqual(arm.owner, "PSO")
-        self.assertIn("等待关节稳定", arm.status)
-        self.assertIsNone(arm.active_goal)
-        for i in range(31, 175):
+        for i in range(30, 50):
+            previous = arm.reference
+            step(i)
+            self.assertEqual(arm.owner, "PSO")
+            self.assertIsNotNone(arm.active_goal)
+            if arm.curve is not old_curve:
+                break
+        self.assertIsNot(arm.curve, old_curve)
+        self.assertGreater(np.max(abs(previous.v)), .08)
+        indices = r.spatial_indices(arm)
+        splice = arm.curve.sample(0.)
+        np.testing.assert_allclose(splice.q[indices], previous.q[indices])
+        np.testing.assert_allclose(splice.v[indices], previous.v[indices])
+        np.testing.assert_allclose(splice.a[indices], previous.a[indices])
+        for i in range(i+1, 175):
             step(i)
         self.assertIn("已到达", arm.status)
         self.assertLess(np.linalg.norm(r.tcp(arm)[:3, 3]-target), .010)
@@ -632,6 +643,46 @@ class TestPlatform(unittest.TestCase):
         step(176)
         self.assertIsNone(arm.active_goal)
         self.assertIsNone(arm.request)
+
+    def test_pso_keeps_tracking_while_every_tick_updates_the_ball(self):
+        r = Runtime("dual", self.archive)
+        self.addCleanup(r.close)
+        arm = r.arms["left"]
+        start = r.tcp(arm)[:3, 3].copy()
+        r.set_source("left", "ball")
+        r.start_space("left")
+        t0 = time.monotonic()
+        r.edit_ball(r.session, "left", xyz=start + [.080, 0., 0.])
+        r.tick(now=t0)
+        discarded = arm.cancel
+        arm.request[0].result(timeout=3)
+        r.edit_ball(r.session, "left", xyz=start + [.007, 0., 0.])
+        r.tick(now=t0 + .02)
+        self.assertTrue(discarded.is_set())
+        self.assertIsNone(arm.active_goal)
+        arm.request[0].result(timeout=3)
+        r.edit_ball(r.session, "left", xyz=start + [.023, 0., 0.])
+        r.tick(now=t0 + .04)
+        self.assertIsNotNone(arm.active_goal)
+        self.assertLessEqual(arm.result[0], .008)
+        applied = set()
+        for i in range(3, 83):
+            target = start + [.023+.0012*(i-2), 0., 0.]
+            r.edit_ball(r.session, "left", xyz=target)
+            r.tick(now=t0 + i*.02)
+            if arm.request:
+                arm.request[0].result(timeout=3)
+            if arm.active_goal is not None:
+                applied.add(arm.applied_version)
+        self.assertGreater(len(applied), 3)
+        self.assertGreater(np.linalg.norm(r.tcp(arm)[:3, 3]-start), .05)
+        self.assertEqual(arm.owner, "PSO")
+        for i in range(83, 240):
+            r.tick(now=t0 + i*.02)
+            if arm.request:
+                arm.request[0].result(timeout=3)
+        self.assertIn("已到达", arm.status)
+        self.assertLessEqual(np.linalg.norm(r.tcp(arm)[:3, 3]-target), .010)
 
     def test_tcp_bundle_includes_imported_model_and_blocks_retirement(self):
         source = self.root/"joint.xml"

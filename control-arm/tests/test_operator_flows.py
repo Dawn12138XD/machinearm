@@ -2,7 +2,7 @@
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import monotonic
+from time import monotonic, sleep
 from types import SimpleNamespace
 import unittest
 
@@ -25,6 +25,11 @@ def pixel_at(viewport, point):
     span = camera.frustum_top - camera.frustum_bottom
     return C.QPoint(round((x-camera.frustum_center)*height/span + viewport.width()/2),
                     round((camera.frustum_top-y)*height/span + (viewport.height()-height)/2))
+
+
+def move_drag(viewport, pos, button, modifiers):
+    W.QApplication.sendEvent(viewport, G.QMouseEvent(C.QEvent.Type.MouseMove,
+        C.QPointF(pos), C.QPointF(viewport.mapToGlobal(pos)), C.Qt.MouseButton.NoButton, button, modifiers))
 
 
 class TestOperatorFlows(unittest.TestCase):
@@ -73,12 +78,20 @@ class TestOperatorFlows(unittest.TestCase):
                     self.wait_until(lambda: arm().source == "ball", lambda: arm().source)
                 initial = arm()
                 anchor = np.asarray(initial.manual.xyz)
-                press, dest = pixel_at(viewport, anchor), pixel_at(viewport, anchor + [.06, 0., 0.])
-                T.QTest.mousePress(viewport, C.Qt.MouseButton.LeftButton,
-                                   C.Qt.KeyboardModifier.ControlModifier, press)
-                T.QTest.mouseMove(viewport, dest)
-                T.QTest.mouseRelease(viewport, C.Qt.MouseButton.LeftButton,
-                                     C.Qt.KeyboardModifier.ControlModifier, dest)
+                distance = .095 if group == "left" else .06
+                press, dest = pixel_at(viewport, anchor), pixel_at(viewport, anchor + [distance, 0., 0.])
+                button, modifiers = C.Qt.MouseButton.LeftButton, C.Qt.KeyboardModifier.ControlModifier
+                T.QTest.mousePress(viewport, button, modifiers, press)
+                if group == "left":
+                    # Send a moving target while the button stays down.
+                    for i in range(1, 33):
+                        move_drag(viewport, press + (dest-press)*(i/32), button, modifiers)
+                        sleep(.045)
+                        W.QApplication.processEvents()
+                    self.assertGreater(np.linalg.norm(np.subtract(arm().tcp, anchor)), .010)
+                else:
+                    move_drag(viewport, dest, button, modifiers)
+                T.QTest.mouseRelease(viewport, button, modifiers, dest)
                 self.wait_until(lambda: np.linalg.norm(np.subtract(arm().manual.xyz, anchor)) > .025,
                                 lambda: f"{arm().status}, target={arm().manual.xyz}")
                 if group == "right":
@@ -110,8 +123,7 @@ class TestOperatorFlows(unittest.TestCase):
             start = pixel_at(viewport, target().xyz)
             end = start + C.QPoint(dx, dy)
             T.QTest.mousePress(viewport, button, mods, start)
-            W.QApplication.sendEvent(viewport, G.QMouseEvent(C.QEvent.Type.MouseMove,
-                C.QPointF(end), C.QPointF(viewport.mapToGlobal(end)), mouse.NoButton, button, mods))
+            move_drag(viewport, end, button, mods)
             T.QTest.mouseRelease(viewport, button, mods, end)
 
         before = np.asarray(target().xyz)

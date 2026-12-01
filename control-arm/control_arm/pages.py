@@ -244,7 +244,7 @@ class SpatialPage(Page):
             text = ("「视图」模式下双击选球，Ctrl＋右键拖动，另按 Shift 在水平面移动。"
                     "勾选「使用姿态目标」后，Ctrl＋左键拖动可旋转。"
                     "指定世界平面或轴时，用 Ctrl＋左键平移、Ctrl＋右键旋转。"
-                    "初始球在 TCP，可先拖球或输入 XYZ 再开始。")
+                    "初始球在 TCP。点「开始跟踪」后，拖动期间机械臂会持续跟随。")
             if view.scene.name == "dual":
                 text = "左臂是蓝球，右臂是橙球。" + text
         if self.target_help.text() != text:

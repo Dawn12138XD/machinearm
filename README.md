@@ -272,7 +272,9 @@ d-0.010e^{-d^2/(2\cdot0.020^2)}
 -0.004(1-3s^2+2s^3)+0.006\|q-q_0\|+0.12\theta .
 $$
 
-线性远场、20/8 mm 高斯和 8 mm 内的终端势阱保留来自 `ttt` 的连续定义。误差高于 2 mm 且改善不足 0.2 mm，或连续关节增量内积小于 $-10^{-4}\,\mathrm{rad}^2$，都计为一次平台或震荡，累计连续五轮后 `AdaptiveLRScheduler` 将增益乘 0.7，最低 0.35，并记录触发原因。首次观测按实际可用轴数记录关节增量。目标较上次提交移动超过 10 mm 或姿态目标变化时重置调度器。搜索目标为 2 mm，候选通过位置门限与可选姿态 5° 检查后进入五次规划及场景碰撞检查。运动中若目标换版，控制循环撤销旧轨迹，等待所选轴速度不高于 0.08 rad/s，再解最新目标。[control-arm/control_arm/backend/dual_arm_control.py:137](control-arm/control_arm/backend/dual_arm_control.py#L137) · [control-arm/control_arm/runtime.py:838](control-arm/control_arm/runtime.py#L838)
+线性远场、20/8 mm 高斯和 8 mm 内的终端势阱保留来自 `ttt` 的连续定义。误差高于 2 mm 且改善不足 0.2 mm，或连续关节增量内积小于 $-10^{-4}\,\mathrm{rad}^2$，都计为一次平台或震荡，累计连续五轮后 `AdaptiveLRScheduler` 将增益乘 0.7，最低 0.35，并记录触发原因。首次观测按实际可用轴数记录关节增量。目标较上次提交移动超过 10 mm 或姿态目标变化时重置调度器。搜索目标为 2 mm，候选通过位置门限与可选姿态 5° 检查后进入五次规划及场景碰撞检查。[control-arm/control_arm/backend/dual_arm_control.py:137](control-arm/control_arm/backend/dual_arm_control.py#L137)
+
+拖动期间，每臂合并最新目标并最多保留一个后台请求，通常每 0.12 s 派发一轮。新解到达时用当前场景和最新目标复核 FK。同一目标换版后，只有请求年龄不超过 0.32 s、目标位置变化不超过 30 mm、可选姿态变化不超过 10° 时，才允许复核其候选，必要时对最新目标做一轮四步阻尼修正。通过同一套位置和姿态接受门限后，从当前参考 $q,\dot q,\ddot q$ 接续五次轨迹。后台求解或替换轨迹被拒绝时，继续当前已验证轨迹及碰撞监测。0.08 rad/s 的起步速度条件用于首次运动。[control-arm/control_arm/spatial.py:172](control-arm/control_arm/spatial.py#L172) · [control-arm/control_arm/runtime.py:843](control-arm/control_arm/runtime.py#L843)
 
 从当前 TCP 向上追溯参与求解的旋转关节。取根部 $c$ 为首轴上最靠近第二轴的点，单轴链取首轴锚点。在每条铰链轴上选固定偏移点 $h_i$，其中 $h_1=c$。相邻轴上两点间距离与关节角无关。将这些距离和末轴到 TCP 的距离相加，得到根部到 TCP 最大距离的外界 $R=\sum_i\lVert h_{i+1}-h_i\rVert$，末点为 TCP。用加权最小二乘收紧 $R$，内置双臂夹爪尖端约为 0.6261 m。链不满足条件时维持基础门限。
 
@@ -282,7 +284,7 @@ d_{\rm accept}=0.008\,\mathrm m+\Delta,\qquad
 d_{\rm settle}=0.010\,\mathrm m+\Delta.
 $$
 
-PSO 继续用原目标 $p^*$ 算残差和显示目标球，径向超出量 $\Delta$ 只放宽位置接受与到达门限。实际到达还要求可选姿态误差不超过 5°、关节速度不超过 0.07 rad/s 并驻留 0.25 s。超范围时显示稳定跟踪状态及原始误差。[control-arm/control_arm/spatial.py:41](control-arm/control_arm/spatial.py#L41) · [control-arm/control_arm/runtime.py:914](control-arm/control_arm/runtime.py#L914)
+PSO 继续用原目标 $p^*$ 算残差和显示目标球，径向超出量 $\Delta$ 只放宽位置接受与到达门限。实际到达还要求可选姿态误差不超过 5°、关节速度不超过 0.07 rad/s 并驻留 0.25 s。超范围时显示稳定跟踪状态及原始误差。[control-arm/control_arm/spatial.py:46](control-arm/control_arm/spatial.py#L46) · [control-arm/control_arm/runtime.py:936](control-arm/control_arm/runtime.py#L936)
 
 视口目标球默认用 MuJoCo 原生透视操纵。指定世界轴或平面时，令 $o$ 为相机位置、$f$ 为相机前向、$a$ 为按下时的球心，令 $d(u)$ 为由视口实际图像区域和相机视锥得到的像素射线。取 $P(u)=o+d(u)\frac{(a-o)\cdot f}{d(u)\cdot f}$，也就是像素射线在固定相机深度上的点。将 $P(u)-P(u_0)$ 投影到所选世界轴后加到 $a$，拖动幅度随透视深度变化，平面近乎侧对相机时也保持有限。[control-arm/control_arm/viewport.py:319](control-arm/control_arm/viewport.py#L319)
 

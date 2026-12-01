@@ -76,7 +76,7 @@ def _tcp_rotation(ik):
             else data.xmat[ik.ee_body_id]).reshape(3, 3)
 
 
-def _tracking_seed(ik, anchor, target, gain, quaternion):
+def tracking_seed(ik, anchor, target, gain, quaternion):
     # ttt/dual_arm_control.py: ArmTracker._seed, with body TCP and pose support.
     q = anchor
     jacobian = np.zeros((3, ik.model.nv))
@@ -122,7 +122,7 @@ def solve_tracking_ik(ik, target, anchor, gain, recovery, *, particles=PARTICLES
         return ik.clamp_joints_rad(anchor), error, angle, 0, 0., [error]
 
     global_fraction = .5 if recovery and recovery % GLOBAL_RETRY == 0 else 0.
-    seed = _tracking_seed(ik, anchor, target, gain, quaternion)
+    seed = tracking_seed(ik, anchor, target, gain, quaternion)
     q, error, steps, elapsed, history = ik.solve_pso_ik(
         target, anchor, n_particles=particles, max_iter=iterations, tolerance=TOLERANCE,
         w_reg=W_REG, warm_start=seed, local_sigma=SIGMA * gain, global_fraction=global_fraction,

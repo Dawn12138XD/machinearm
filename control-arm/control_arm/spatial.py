@@ -5,6 +5,8 @@ qpos and effective bounds. solve adapts named TCPs to backend/dual_arm_control.p
 ReachSphere derives a geometric outer reach from model.py's MuJoCo chain;
 runtime.py uses its radial excess for position acceptance and arrival.
 REACH_FIT_STEPS=8 and REACH_FIT_EPS=1e-6 m bound the link-length fit.
+Live retargeting accepts rechecked nearby samples (LIVE_TARGET_STEP=.03 m,
+LIVE_TARGET_ANGLE=10 degrees); larger changes discard the pending result.
 """
 from dataclasses import dataclass
 from threading import Event
@@ -13,7 +15,8 @@ from time import monotonic
 import mujoco as mj
 import numpy as np
 
-from .backend.dual_arm_control import ITERATIONS, PARTICLES, orientation_error, solve_tracking_ik
+from .backend.dual_arm_control import (ITERATIONS, PARTICLES, orientation_error,
+                                       solve_tracking_ik, tracking_seed)
 from .backend.trajectory_controller import TrajectoryController
 
 TARGET_AGE = .35
@@ -23,6 +26,8 @@ POSITION_ARRIVAL = .010
 ORIENTATION_ACCEPT = np.deg2rad(5.)
 REQUEST_INTERVAL = .12
 SOLVE_BUDGET = .30  # seconds, cooperative cancellation between generations
+LIVE_TARGET_STEP = .030
+LIVE_TARGET_ANGLE = np.deg2rad(10.)
 REACH_FIT_STEPS, REACH_FIT_EPS = 8, 1.e-6
 _HINGE = mj.mjtJoint.mjJNT_HINGE
 
@@ -152,16 +157,57 @@ class IKJob:
     iterations: int = ITERATIONS
 
 
-def solve(job):
-    deadline = monotonic()+SOLVE_BUDGET
-    model = job.scene.model
-    kind, key = job.tcp.split(":", 1)
-    ids = np.array([j.actuator for j in job.axes], dtype=int)
+def ik_controller(scene, axes, tcp):
+    model = scene.model
+    kind, key = tcp.split(":", 1)
+    ids = np.array([j.actuator for j in axes], dtype=int)
     ik = TrajectoryController(model, key if kind == "body" else model.body(
         int(model.site_bodyid[model.site(key).id])).name, actuator_ids=ids,
         ee_site_name=key if kind == "site" else None)
     if kind == "body":
         ik.ee_site_id = -1
+    return ik
+
+
+def nearby_target(before, after):
+    if (before.target_id != after.target_id or before.source != after.source
+            or np.linalg.norm(np.subtract(before.xyz, after.xyz)) > LIVE_TARGET_STEP):
+        return False
+    if before.quaternion is None or after.quaternion is None:
+        return before.quaternion is after.quaternion
+    return abs(np.dot(before.quaternion, after.quaternion)) >= np.cos(LIVE_TARGET_ANGLE/2)
+
+
+def target_error(position, rotation, target):
+    distance = float(np.linalg.norm(position-target.xyz))
+    angle = None
+    if target.quaternion is not None:
+        desired = np.empty(9)
+        mj.mju_quat2Mat(desired, np.asarray(target.quaternion))
+        angle = orientation_error(desired.reshape(3, 3), rotation)
+    return distance, angle
+
+
+def recheck(ik, scene, qpos, tcp, angles, target, limit, moved):
+    """Validate the candidate in the current scene and refine a moving target once."""
+    ik.data.qpos[:] = qpos
+    angles = ik.clamp_joints_rad(angles)
+
+    def residual(q):
+        point = ik.forward_kinematics(q)
+        return target_error(point, scene.pose(ik.data, tcp)[:3, :3], target)
+
+    error, angle = residual(angles)
+    if moved and (error > limit or (angle is not None and angle > ORIENTATION_ACCEPT)):
+        quaternion = None if target.quaternion is None else np.asarray(target.quaternion)
+        angles = tracking_seed(ik, angles, np.asarray(target.xyz), 1., quaternion)
+        error, angle = residual(angles)
+    return angles, error, angle
+
+
+def solve(job):
+    deadline = monotonic()+SOLVE_BUDGET
+    ik = ik_controller(job.scene, job.axes, job.tcp)
     ik.set_joint_limits(job.lower, job.upper)
     ik.data.qpos[:] = job.qpos
     quaternion = job.target.quaternion
