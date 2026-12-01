@@ -159,7 +159,8 @@ class SpatialPage(Page):
         arm = view.arms[group]
         with silent(self.algorithm):
             select_value(self.algorithm, arm.algorithm)
-        sources = [("手动 XYZ", "manual")]
+        single_hardware = view.mode == "hardware" and len(view.arms) == 1
+        sources = [("手动 XYZ／目标球" if single_hardware else "手动 XYZ", "manual")]
         if view.mode == "simulation":
             sources += [("仿真小球（真值）", "ball"), ("仿真双目（估计）", "stereo")]
         choices(self.source, sources, arm.source)
@@ -237,15 +238,21 @@ class SpatialPage(Page):
         self.joints.refresh(view, group)
 
     def update_target_help(self, view, arm):
+        drag_help = ("「视图」模式下双击选球，Ctrl＋右键拖动，另按 Shift 在水平面移动。"
+                     "勾选「使用姿态目标」后，Ctrl＋左键拖动可旋转。"
+                     "指定世界平面或轴时，用 Ctrl＋左键平移、Ctrl＋右键旋转。")
         if view.mode == "hardware":
             text = "在 XYZ 栏输入所选参考系中的目标位置。确认零位并使能目标轴后，可启动跟踪。"
+            if len(view.arms) == 1 and arm.algorithm == "PSO":
+                if arm.tcp is None or view.preview_group:
+                    text += " 连接并加载标定，等待姿态同步并退出标定预览后可拖动目标球。"
+                else:
+                    text = (f"{drag_help} 拖动时 XYZ 同步更新。确认零位并使能目标轴后点「开始跟踪」。"
+                            "跟踪中拖球会更新实机目标。规划失败时查看下方状态，调整目标后重试。")
         elif arm.source == "stereo":
             text = "前往「视觉」，启动双目并在左右画面框选同一目标。定位成功后回到此页开始跟踪。"
         else:
-            text = ("「视图」模式下双击选球，Ctrl＋右键拖动，另按 Shift 在水平面移动。"
-                    "勾选「使用姿态目标」后，Ctrl＋左键拖动可旋转。"
-                    "指定世界平面或轴时，用 Ctrl＋左键平移、Ctrl＋右键旋转。"
-                    "初始球在 TCP。点「开始跟踪」后，拖动期间机械臂会持续跟随。")
+            text = f"{drag_help} 初始球在 TCP。点「开始跟踪」后，拖动期间机械臂会持续跟随。"
             if view.scene.name == "dual":
                 text = "左臂是蓝球，右臂是橙球。" + text
         if self.target_help.text() != text:

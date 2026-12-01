@@ -1,4 +1,4 @@
-"""Goal -> per-arm owner / trajectory / policy -> simulation or H7 -> UI snapshots.
+"""pages.py / viewport.py -> Targets -> per-arm owner -> simulation or H7 -> UI snapshots.
 
 Runtime owns one MjData and task state. Arm owns reference, calibration and lease.
 Worker owns control timing and the latest-only input mailbox.
@@ -164,12 +164,12 @@ class Runtime:
             candidates = scene.hardware_tcps(group) if mode == "hardware" else scene.tcps[group]
             tcp = next(iter(candidates), None)
             arms[group] = Arm(axes, Reference.stationary(q), tcp, q.copy())
-            if tcp:
+            if tcp and (mode == "simulation" or len(scene.axes) > 1):
                 point = tuple(scene.pose(scene.data, tcp)[:3, 3])
                 now = monotonic()
                 targets.publish(group, Target(session, "manual", group, now, point))
+                scene.data.mocap_pos[scene.marker(group)] = point
                 if mode == "simulation":
-                    scene.data.mocap_pos[scene.marker(group)] = point
                     targets.publish(group, Target(session, "ball", group, now, point))
         return PreparedSession(scene, mode, session, arms, targets, FrameHistory(session), mj.MjData(scene.model))
 
@@ -744,13 +744,17 @@ class Runtime:
                 quat = transformed
         quaternion = None if quat is None else tuple(quat)
         self.targets.publish(group, Target(self.session, "manual", group, now, tuple(xyz), quaternion))
+        self.data.mocap_pos[self.scene.marker(group)] = xyz
         if self.mode == "simulation":
-            self.data.mocap_pos[self.scene.marker(group)] = xyz
             self.targets.publish(group, Target(self.session, "ball", group, now, tuple(xyz), quaternion))
 
     def edit_ball(self, session, group, *, xyz=None, quaternion=None):
-        if (session != self.session or self.mode != "simulation" or group not in self.arms
+        if (session != self.session or group not in self.arms
                 or self.targets.sources.get(group, "manual") == "stereo"):
+            return
+        arm = self.arms[group]
+        if self.mode == "hardware" and (len(self.arms) != 1 or arm.algorithm != "PSO"
+                                        or self.preview is not None or self.tcp(arm) is None):
             return
         current = self.targets.get(group, monotonic(), source="manual")[1]
         if current is None or (quaternion is not None and current.quaternion is None):
@@ -915,6 +919,13 @@ class Runtime:
                 arm.acceleration = None
             arm.last, arm.actual, arm.velocity = last, q, v
         mj.mj_forward(self.scene.model, self.data)
+        if len(self.arms) == 1:
+            group, arm = next(iter(self.arms.items()))
+            # Seed from the first calibrated TCP and preserve any operator target.
+            if self.targets.get(group, now, source="manual")[1] is None:
+                pose = self.tcp(arm)
+                if pose is not None:
+                    self.set_target(group, pose[:3, 3])
 
 
     def _run_pso(self, group, arm, now, version, target, excess):

@@ -197,6 +197,96 @@ class TestOperatorFlows(unittest.TestCase):
         self.assertIn("-0.50°", entry.values.text())
         self.assertTrue(all(cmd in (0x32, 0x19) for cmd, _ in board.sent))
 
+    def test_single_arm_hardware_pso_uses_dragged_manual_target(self):
+        archive = Archive(Path(self.enterContext(TemporaryDirectory())))
+        scene = Scene("arm4", archive)
+        _, calibration = save_arm_profile(archive, scene, "arm", "h7-com11", "0000002A", "COM11")
+        board = SimulatedPort(42)
+        board.position[:] = [12., -24., 5., 30., 0., 8., 0.]
+        self.enterContext(patch("serial.Serial", return_value=board))
+        window = Window("arm4", mode="hardware", page="硬件", archive=archive, restore_workspace=False)
+        self.addCleanup(window.close)
+        window.show()
+        hardware, page, viewport = window.pages["硬件"], window.pages["空间"], window.viewport
+
+        def arm():
+            return window.worker.view.arms["arm"]
+
+        def click(on_page, text):
+            button = next(b for b in on_page.findChildren(W.QPushButton) if b.text() == text)
+            T.QTest.mouseClick(button, C.Qt.MouseButton.LeftButton)
+
+        self.assertIsNone(arm().manual)
+        click(hardware, "连接并读取反馈")
+        self.wait_until(lambda: "当前连接只读" in hardware.state.text(), hardware.state.text)
+        click(hardware, "加载")
+        self.wait_until(lambda: arm().manual is not None and arm().tcp is not None, hardware.state.text)
+        anchor = np.array(arm().tcp)
+        np.testing.assert_allclose(arm().manual.xyz, anchor)
+        self.assertEqual(arm().calibration.ref, calibration)
+        with patch("control_arm.pages.confirm", return_value=True):
+            click(hardware, "确认本次零位")
+            self.wait_until(lambda: arm().confirmed, hardware.state.text)
+            click(hardware, "使能")
+        self.wait_until(lambda: len(arm().raw) == 7 and all(st.state == 1 for st in arm().raw),
+                        hardware.state.text)
+        window.open_page("空间")
+        self.wait_until(lambda: "Ctrl＋右键" in page.target_help.text() and viewport.renderer is not None,
+                        page.target_help.text)
+        self.assertEqual(page.source.currentData(), "manual")
+        self.assertIn("目标球", page.source.currentText())
+        self.assertEqual(page.source.findData("ball"), -1)
+        mouse, keys = C.Qt.MouseButton, C.Qt.KeyboardModifier
+
+        def drag(button, modifiers, dx, dy):
+            start = pixel_at(viewport, np.array(arm().manual.xyz))
+            end = start + C.QPoint(dx, dy)
+            T.QTest.mousePress(viewport, button, modifiers, start)
+            move_drag(viewport, end, button, modifiers)
+            T.QTest.mouseRelease(viewport, button, modifiers, end)
+
+        T.QTest.mouseDClick(viewport, mouse.LeftButton, pos=pixel_at(viewport, anchor))
+        self.assertEqual(viewport.selected_ball, "arm")
+        drag(mouse.RightButton, keys.ControlModifier | keys.ShiftModifier, 9, 0)
+        self.wait_until(lambda: np.linalg.norm(np.subtract(arm().manual.xyz, anchor)) > .012,
+                        lambda: str(arm().manual))
+        target = arm().manual.xyz
+        self.wait_until(lambda: np.allclose([w.value() for w in page.xyz], target, atol=.0001),
+                        page.position.text)
+        self.assertEqual(arm().owner, "空闲")
+        self.assertFalse(any(cmd == 0x2A for cmd, _ in board.sent))
+
+        click(page, "开始跟踪")
+        self.wait_until(lambda: any(cmd == 0x2A and body[0] == 0x7F for cmd, body in board.sent)
+                        and np.linalg.norm(np.subtract(arm().tcp, target)) < .009,
+                        lambda: arm().status)
+        before = tuple(board.position)
+        window.drag_axis.setCurrentText("XY")
+        drag(mouse.LeftButton, keys.ControlModifier, -9, -3)
+        self.wait_until(lambda: np.linalg.norm(np.subtract(arm().manual.xyz, target)) > .012
+                        and np.linalg.norm(np.subtract(board.position, before)) > .15,
+                        lambda: arm().status)
+        self.assertEqual(arm().owner, "PSO")
+
+        board.ages_ms[:] = [900]*7
+        self.wait_until(lambda: arm().owner == "空闲" and arm().tcp is None, lambda: arm().status)
+        frozen = arm().manual.xyz
+        drag(mouse.LeftButton, keys.ControlModifier, 10, 3)
+        self.wait_until(lambda: "等待姿态同步" in page.target_help.text(), page.target_help.text)
+        self.assertEqual(arm().manual.xyz, frozen)
+        board.ages_ms[:] = [3]*7
+        self.wait_until(lambda: arm().tcp is not None, lambda: arm().status)
+        before = sum(cmd == 0x2A for cmd, _ in board.sent)
+        T.QTest.qWait(175)
+        self.assertEqual(arm().owner, "空闲")
+        self.assertEqual(sum(cmd == 0x2A for cmd, _ in board.sent), before)
+        click(page, "开始跟踪")
+        self.wait_until(lambda: arm().owner == "PSO"
+                        and sum(cmd == 0x2A for cmd, _ in board.sent) > before,
+                        lambda: arm().status)
+        click(page, "停止")
+        self.wait_until(lambda: arm().owner == "空闲", lambda: arm().status)
+
     def test_start_pso_and_drag_both_arms_to_reachable_targets(self):
         folder = self.enterContext(TemporaryDirectory())
         window = Window("dual", page=PAGES[2], archive=Archive(Path(folder)), restore_workspace=False)

@@ -32,7 +32,9 @@
 
 从 `control-arm/start.bat` 选 **4 → 1** 进入 `arm4` 单臂实机，可使用 COM11 的现有设备及标定档案。选 **4 → 2** 或 **1 → 3** 进入 `arm4_final_gripper` 双臂实机。硬件页按场景和操作臂筛选档案。连接后加载标定，核对本次零位并使能所需轴，再从关节页提交角度或在空间页启动 PSO。双臂视口一直显示两条臂，并逐臂标注姿态同步状态。双臂运动需要两侧新鲜反馈。菜单 **1 → 2** 查询七轴原始电机角并释放串口。新固件保留达妙网页的原协议，通过带时标状态、轴掩码位置参考和租约支持工作台运动。[control-arm/start.bat:90](control-arm/start.bat#L90) · [实机操作说明](control-arm/README.md#实机连接标定与存零) · [固件协议](control-arm/firmware/README.md#串口协议)
 
-菜单 **3** 打开双臂仿真。左侧三维视口显示相机和黄色感知球，右侧上下排列左右 RGB。框选并定位成功后显示同帧真值、解算坐标、差值范数、检测置信度和青色目标框。 [control-arm/control_arm/pages.py:965](control-arm/control_arm/pages.py#L965)
+单臂实机加载现有标定并同步姿态后，进入「空间 → PSO → 手动 XYZ／目标球」。拖动蓝球会同步更新 XYZ。确认零位、使能所需轴并点「开始跟踪」后，继续拖球可在线更新实体臂的目标。反馈过期时停止跟踪，恢复同步后需重新开始。[单臂实机拖球](control-arm/README.md#pso-目标球与双目框选) · [control-arm/control_arm/runtime.py:751](control-arm/control_arm/runtime.py#L751)
+
+菜单 **3** 打开双臂仿真。左侧三维视口显示相机和黄色感知球，右侧上下排列左右 RGB。框选并定位成功后显示同帧真值、解算坐标、差值范数、检测置信度和青色目标框。 [control-arm/control_arm/pages.py:1026](control-arm/control_arm/pages.py#L1026)
 
 
 项目统一基于 **Anaconda `t88`** Python 环境（解释器路径：`D:\software\Anaconda\envs\t88\python.exe`）运行，支持在 PowerShell 或终端中直接执行：
@@ -102,7 +104,7 @@ $$\Delta d = \| x_{\text{EE}} - x_{\text{target}} \|_2 = \sqrt{(x_7 - x_{\text{t
 
 内置双臂场景的左右相机中心位于世界 $(0.08,\pm0.06,0.78)\,\mathrm m$，朝世界 $+X$，三维外壳与相机中心使用相同的 MJCF 安装坐标。双目线程在同一个模型的独立数据区中复制每帧关节姿态和黄色感知球位置。左右图像由该状态采集，解算后的世界坐标 $\hat p_W$ 与同帧球心 $p_W$ 的差为 $e_W=\hat p_W-p_W$，视觉页显示 $\lVert e_W\rVert_2$。模型球心仅用于误差计算，发布给空间控制的是通过质量检查的视觉估计。[control-arm/control_arm/backend/upper_body.xml:27](control-arm/control_arm/backend/upper_body.xml#L27) · [control-arm/control_arm/backend/tracker/simulation.py:41](control-arm/control_arm/backend/tracker/simulation.py#L41) · [control-arm/control_arm/backend/tracker/evaluation.py:10](control-arm/control_arm/backend/tracker/evaluation.py#L10)
 
-有效定位帧用青色框标出左右图中参与三角测量的配对目标。设左右检测分数为 $c_L,c_R\in[0,1]$，双目检测置信度取 $\min(c_L,c_R)$，默认有效定位门限为 0.30。视觉页用百分比显示三者。[control-arm/control_arm/backend/tracker/default.yaml:11](control-arm/control_arm/backend/tracker/default.yaml#L11) · [control-arm/control_arm/backend/tracker/service.py:272](control-arm/control_arm/backend/tracker/service.py#L272) · [control-arm/control_arm/pages.py:1070](control-arm/control_arm/pages.py#L1070)
+有效定位帧用青色框标出左右图中参与三角测量的配对目标。设左右检测分数为 $c_L,c_R\in[0,1]$，双目检测置信度取 $\min(c_L,c_R)$，默认有效定位门限为 0.30。视觉页用百分比显示三者。[control-arm/control_arm/backend/tracker/default.yaml:11](control-arm/control_arm/backend/tracker/default.yaml#L11) · [control-arm/control_arm/backend/tracker/service.py:272](control-arm/control_arm/backend/tracker/service.py#L272) · [control-arm/control_arm/pages.py:1131](control-arm/control_arm/pages.py#L1131)
 
 Windows 下双击工程根目录的 [start_tracker.bat](start_tracker.bat#L1)，即可用 `t88` 环境打开 MuJoCo 原生三维窗口、双目画面和关节面板。启动脚本默认使用 640×480，并开启逐帧评估记录。终端持续输出 `WAIT_SELECTION` 时，视觉管线已运行，等待用户框选。跟踪器子目录也提供启动入口，两处入口均从工程根目录运行并转发额外启动参数。若终端显示 `Startup or runtime failure`，可查看同一窗口上方的原始错误与退出码。[ttt/tracker/start_tracker.bat#L2](ttt/tracker/start_tracker.bat#L2)[ttt/tracker/main.py#L112](ttt/tracker/main.py#L112) · [start_tracker.bat#L20](start_tracker.bat#L20)
 
@@ -290,9 +292,9 @@ d_{\rm accept}=0.008\,\mathrm m+\Delta,\qquad
 d_{\rm settle}=0.010\,\mathrm m+\Delta.
 $$
 
-PSO 继续用原目标 $p^*$ 算残差和显示目标球，径向超出量 $\Delta$ 只放宽位置接受与到达门限。实际到达还要求可选姿态误差不超过 5°、关节速度不超过 0.07 rad/s 并驻留 0.25 s。超范围时显示稳定跟踪状态及原始误差。[control-arm/control_arm/spatial.py:46](control-arm/control_arm/spatial.py#L46) · [control-arm/control_arm/runtime.py:945](control-arm/control_arm/runtime.py#L945)
+PSO 继续用原目标 $p^*$ 算残差和显示目标球，径向超出量 $\Delta$ 只放宽位置接受与到达门限。实际到达还要求可选姿态误差不超过 5°、关节速度不超过 0.07 rad/s 并驻留 0.25 s。超范围时显示稳定跟踪状态及原始误差。[control-arm/control_arm/spatial.py:46](control-arm/control_arm/spatial.py#L46) · [control-arm/control_arm/runtime.py:952](control-arm/control_arm/runtime.py#L952)
 
-视口目标球默认用 MuJoCo 原生透视操纵。指定世界轴或平面时，令 $o$ 为相机位置、$f$ 为相机前向、$a$ 为按下时的球心，令 $d(u)$ 为由视口实际图像区域和相机视锥得到的像素射线。取 $P(u)=o+d(u)\frac{(a-o)\cdot f}{d(u)\cdot f}$，也就是像素射线在固定相机深度上的点。将 $P(u)-P(u_0)$ 投影到所选世界轴后加到 $a$，拖动幅度随透视深度变化，平面近乎侧对相机时也保持有限。[control-arm/control_arm/viewport.py:368](control-arm/control_arm/viewport.py#L368)
+视口目标球默认用 MuJoCo 原生透视操纵。指定世界轴或平面时，令 $o$ 为相机位置、$f$ 为相机前向、$a$ 为按下时的球心，令 $d(u)$ 为由视口实际图像区域和相机视锥得到的像素射线。取 $P(u)=o+d(u)\frac{(a-o)\cdot f}{d(u)\cdot f}$，也就是像素射线在固定相机深度上的点。将 $P(u)-P(u_0)$ 投影到所选世界轴后加到 $a$，拖动幅度随透视深度变化，平面近乎侧对相机时也保持有限。[control-arm/control_arm/viewport.py:370](control-arm/control_arm/viewport.py#L370)
 
 代码位置：[`ttt/trajectory_controller.py#L35`](ttt/trajectory_controller.py#L35) 及核心求解器 [`ttt/trajectory_controller.py#L98`](ttt/trajectory_controller.py#L98)
 

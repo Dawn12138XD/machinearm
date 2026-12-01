@@ -49,7 +49,7 @@ class Viewport(W.QLabel):
         self.options.sitegroup[3:5] = 0
         self.group = None
         self.axes = True
-        self.target_rotation_enabled = False
+        self.space_active = False
         self.collision_overlay = False
         self.highlight_joint = None
         self.drag_axis = VIEW_MODE
@@ -164,12 +164,12 @@ class Viewport(W.QLabel):
             self._axes(scene, pose[:3, 3], pose[:3, :3], .10)
         if self.group in view.arms and view.arms[self.group].target:
             target = view.arms[self.group].target
-            if target.source == "stereo" or view.mode == "hardware":
+            drawn_target = self._manual_target(self.group, view)
+            if target.source == "stereo" or (view.mode == "hardware" and
+                                             (len(view.arms) > 1 or drawn_target is not None)):
                 color = [.3, 1., .4, .6] if target.source == "stereo" else [.3, .78, 1., .75]
                 self._sphere(scene, np.asarray(target.xyz), color, .022)
-            drawn_target = view.arms[self.group].manual
-            if (self.target_rotation_enabled and view.mode == "simulation"
-                    and drawn_target and drawn_target.quaternion is not None and target.source != "stereo"):
+            if self.space_active and drawn_target and drawn_target.quaternion is not None:
                 matrix = np.empty(9)
                 mj.mju_quat2Mat(matrix, np.asarray(drawn_target.quaternion))
                 self._axes(scene, np.asarray(target.xyz), matrix.reshape(3, 3), .10)
@@ -233,10 +233,15 @@ class Viewport(W.QLabel):
         depth = np.dot(normal, anchor-origin)/denom
         return origin+ray*depth if depth > 0 else None
 
-    def _manual_target(self, group):
-        view = self.live_view()
+    def _manual_target(self, group, view=None):
+        view = self.live_view() if view is None else view
         arm = view.arms.get(group) if view.session == self.view.session else None
-        return arm.manual if arm is not None and arm.source != "stereo" else None
+        if arm is None or arm.source == "stereo":
+            return None
+        if view.mode == "hardware" and (not self.space_active or len(view.arms) != 1
+                                        or view.preview_group or arm.tcp is None or arm.algorithm != "PSO"):
+            return None
+        return arm.manual
 
     def _vision_ball(self):
         view = self.live_view()
@@ -258,7 +263,7 @@ class Viewport(W.QLabel):
 
     def mousePressEvent(self, event):
         self.previous = event.position()
-        if not self.renderer or self.view.mode != "simulation":
+        if not self.renderer:
             return
         if not event.modifiers() & C.Qt.KeyboardModifier.ControlModifier:
             return
@@ -298,7 +303,7 @@ class Viewport(W.QLabel):
 
     def mouseDoubleClickEvent(self, event):
         if (event.button() != C.Qt.MouseButton.LeftButton or not self.renderer
-                or self.view.mode != "simulation" or self.view.session.startswith("preview-")):
+                or self.view.session.startswith("preview-")):
             return
         origin, ray = self._ray(event.position())
         hits = []
@@ -313,7 +318,7 @@ class Viewport(W.QLabel):
             self.targetSelected.emit(self.selected_ball)
 
     def _can_rotate_target(self):
-        if not self.target_rotation_enabled or self.view.mode != "simulation":
+        if not self.space_active:
             return False
         target = self._manual_target(self.group)
         return target is not None and target.quaternion is not None

@@ -229,7 +229,7 @@ class Window(W.QMainWindow):
         if index < 0:
             return
         self.stack.setCurrentIndex(index)
-        self.viewport.target_rotation_enabled = PAGES[index] == "空间"
+        self.viewport.space_active = PAGES[index] == "空间"
         self.viewport.show_vision(PAGES[index] == "视觉")
         self.viewport.target_rotation = None
         if PAGES[index] != "模型":
