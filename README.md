@@ -30,7 +30,7 @@
 
 工作台的界面、算法、状态与执行文件按功能列在 [Control Arm 数据流与实现](control-arm/README.md#数据流与实现)。鼠标按键、PSO 开始及双目框选顺序见 [PSO 目标球与双目框选](control-arm/README.md#pso-目标球与双目框选)。
 
-菜单 **3** 打开双臂仿真。左侧三维视口显示相机和黄色感知球，右侧上下排列左右 RGB。在两幅图中选中同一个球后，显示同帧真值、解算坐标和差值范数。 [control-arm/control_arm/pages.py:948](control-arm/control_arm/pages.py#L948)
+菜单 **3** 打开双臂仿真。左侧三维视口显示相机和黄色感知球，右侧上下排列左右 RGB。框选并定位成功后显示同帧真值、解算坐标、差值范数、检测置信度和青色目标框。 [control-arm/control_arm/pages.py:965](control-arm/control_arm/pages.py#L965)
 
 
 项目统一基于 **Anaconda `t88`** Python 环境（解释器路径：`D:\software\Anaconda\envs\t88\python.exe`）运行，支持在 PowerShell 或终端中直接执行：
@@ -99,6 +99,8 @@ $$\Delta d = \| x_{\text{EE}} - x_{\text{target}} \|_2 = \sqrt{(x_7 - x_{\text{t
 ### 4.0 双目定位与双臂安装
 
 内置双臂场景的左右相机中心位于世界 $(0.08,\pm0.06,0.78)\,\mathrm m$，朝世界 $+X$，三维外壳与相机中心使用相同的 MJCF 安装坐标。双目线程在同一个模型的独立数据区中复制每帧关节姿态和黄色感知球位置。左右图像由该状态采集，解算后的世界坐标 $\hat p_W$ 与同帧球心 $p_W$ 的差为 $e_W=\hat p_W-p_W$，视觉页显示 $\lVert e_W\rVert_2$。模型球心仅用于误差计算，发布给空间控制的是通过质量检查的视觉估计。[control-arm/control_arm/backend/upper_body.xml:27](control-arm/control_arm/backend/upper_body.xml#L27) · [control-arm/control_arm/backend/tracker/simulation.py:41](control-arm/control_arm/backend/tracker/simulation.py#L41) · [control-arm/control_arm/backend/tracker/evaluation.py:10](control-arm/control_arm/backend/tracker/evaluation.py#L10)
+
+有效定位帧用青色框标出左右图中参与三角测量的配对目标。设左右检测分数为 $c_L,c_R\in[0,1]$，双目检测置信度取 $\min(c_L,c_R)$，默认有效定位门限为 0.30。视觉页用百分比显示三者。[control-arm/control_arm/backend/tracker/default.yaml:11](control-arm/control_arm/backend/tracker/default.yaml#L11) · [control-arm/control_arm/backend/tracker/service.py:272](control-arm/control_arm/backend/tracker/service.py#L272) · [control-arm/control_arm/pages.py:1070](control-arm/control_arm/pages.py#L1070)
 
 Windows 下双击工程根目录的 [start_tracker.bat](start_tracker.bat#L1)，即可用 `t88` 环境打开 MuJoCo 原生三维窗口、双目画面和关节面板。启动脚本默认使用 640×480，并开启逐帧评估记录。终端持续输出 `WAIT_SELECTION` 时，视觉管线已运行，等待用户框选。跟踪器子目录也提供启动入口，两处入口均从工程根目录运行并转发额外启动参数。若终端显示 `Startup or runtime failure`，可查看同一窗口上方的原始错误与退出码。[ttt/tracker/start_tracker.bat#L2](ttt/tracker/start_tracker.bat#L2)[ttt/tracker/main.py#L112](ttt/tracker/main.py#L112) · [start_tracker.bat#L20](start_tracker.bat#L20)
 

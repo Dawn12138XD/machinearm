@@ -160,9 +160,14 @@ class TestOperatorFlows(unittest.TestCase):
         self.addCleanup(page.close)
         rgb = np.zeros((160, 240, 3), dtype=np.uint8)
         view = SimpleNamespace(session="stereo", preview_group=None)
-        packet = {"valid": True, "position_world_m": [1.01, -.02, .6]}
+        left = {"bbox_xyxy_px": [24, 26, 64, 60], "track_id": 4, "detection_confidence": .58}
+        right = {"bbox_xyxy_px": [18, 26, 58, 60], "track_id": 5, "detection_confidence": .765}
+        other = {"bbox_xyxy_px": [110, 26, 150, 60], "track_id": 8, "detection_confidence": .91}
+        rows = ([left, other], [right])
+        packet = {"valid": True, "position_world_m": [1.01, -.02, .6], "left": left, "right": right,
+                  "confidence": {"detection_pair_min": .58, "localization_probability": None}}
         stereo = SimpleNamespace(session=view.session, paused=False,
-                                 view=VisionView(7, (rgb, rgb), ([], []), packet, "VALID",
+                                 view=VisionView(7, (rgb, rgb), rows, packet, "VALID",
                                                  np.hypot(.01, .02), (1., 0., .6)),
                                  selection=None, close=lambda: None)
         page.stereo = stereo
@@ -174,6 +179,10 @@ class TestOperatorFlows(unittest.TestCase):
         self.assertEqual(page.truth.text(), "1.0000, 0.0000, 0.6000")
         self.assertEqual(page.estimate.text(), "1.0100, -0.0200, 0.6000")
         self.assertEqual(page.norm.text(), "22.4")
+        self.assertEqual(page.confidence.text(), "左目 58.0% · 右目 76.5% · 双目最低 58.0%")
+        self.assertEqual(page.left.canvas.toImage().pixelColor(24, 42), G.QColor("#31e6ff"))
+        self.assertEqual(page.right.canvas.toImage().pixelColor(18, 42), G.QColor("#31e6ff"))
+        self.assertEqual(page.left.canvas.toImage().pixelColor(110, 42), G.QColor("black"))
 
         def drag(image, button):
             T.QTest.mousePress(image, button, pos=C.QPoint(40, 40))
@@ -190,15 +199,20 @@ class TestOperatorFlows(unittest.TestCase):
         self.assertIn("右目", page.message.text())
         self.assertEqual(page.frame, 7)
         self.assertEqual(page.truth.text(), "1.0000, 0.0000, 0.6000")
+        self.assertIn("双目最低 58.0%", page.confidence.text())
+        self.assertEqual(page.left.canvas.toImage().pixelColor(24, 42), G.QColor("#31e6ff"))
         drag(page.right, C.Qt.MouseButton.LeftButton)
         self.assertEqual(stereo.selection[2], 7)
-        stereo.view = VisionView(8, (rgb, rgb), ([], []), None, "NO_UNAMBIGUOUS_PAIR")
+        stereo.view = VisionView(7, (rgb, rgb), rows, None, "NO_UNAMBIGUOUS_PAIR")
         page.refresh(view, "left")
         self.assertIn("重新框选", page.message.text())
+        self.assertEqual(page.confidence.text(), "—")
+        self.assertEqual(page.left.canvas.toImage().pixelColor(24, 42), G.QColor("#f9d85b"))
         page.stop()
         self.assertIsNone(page.left.original)
         self.assertEqual(page.left.text(), "左目 RGB")
         self.assertEqual(page.norm.text(), "—")
+        self.assertEqual(page.confidence.text(), "—")
 
     def test_drag_yellow_ball_in_3d_keeps_arm_targets_separate(self):
         folder = self.enterContext(TemporaryDirectory())

@@ -878,7 +878,7 @@ class FrameImage(W.QLabel):
         self.start, self.original = None, None
         self.band = W.QRubberBand(W.QRubberBand.Shape.Rectangle, self)
 
-    def set_frame(self, rgb, tracks):
+    def set_frame(self, rgb, tracks, target=None):
         rgb = np.ascontiguousarray(rgb)
         height, width = rgb.shape[:2]
         self.original = (width, height)
@@ -886,11 +886,28 @@ class FrameImage(W.QLabel):
         canvas = G.QPixmap.fromImage(image)
         brush = G.QPainter(canvas)
         try:
-            brush.setPen(G.QPen(G.QColor("#f9d85b"), 2))
-            for track in tracks:
-                x, y, x2, y2 = track["bbox_xyxy_px"]
+            if target is not None and target.get("bbox_xyxy_px") is not None:
+                x, y, x2, y2 = target["bbox_xyxy_px"]
+                color = G.QColor("#31e6ff")
+                brush.setPen(G.QPen(color, 4))
                 brush.drawRect(C.QRectF(x, y, x2-x, y2-y))
-                brush.drawText(C.QPointF(x+2, max(12., y-4)), str(track["track_id"]))
+                score = target.get("detection_confidence")
+                if score is not None:
+                    font = brush.font()
+                    font.setPixelSize(max(14, width//48))
+                    brush.setFont(font)
+                    text = f"{score:.1%}"
+                    metrics = brush.fontMetrics()
+                    w, h = metrics.horizontalAdvance(text)+12, metrics.height()+6
+                    caption = C.QRectF(min(x, width-w), max(0, y-h), w, h)
+                    brush.fillRect(caption, G.QColor("#10283b"))
+                    brush.drawText(caption, C.Qt.AlignmentFlag.AlignCenter, text)
+            else:
+                brush.setPen(G.QPen(G.QColor("#f9d85b"), 2))
+                for track in tracks:
+                    x, y, x2, y2 = track["bbox_xyxy_px"]
+                    brush.drawRect(C.QRectF(x, y, x2-x, y2-y))
+                    brush.drawText(C.QPointF(x+2, max(12., y-4)), str(track["track_id"]))
         finally:
             brush.end()
         self.canvas = canvas
@@ -949,7 +966,8 @@ class VisionPage(Page):
     def __init__(self, window):
         super().__init__("视觉感知", "在左侧三维视口按 Ctrl＋右键拖动黄色感知球，加 Shift 在水平面移动。"
                          "等上下两幅画面出现检测框后，用鼠标左键分别框住同一个球。"
-                         "第一次框选冻结画面，匹配成功后恢复。选错或丢失时点「清除目标」重选。")
+                         "第一次框选冻结画面，匹配成功后恢复。青色框标出已定位目标。"
+                         "选错或丢失时点「清除目标」重选。")
         self.window, self.stereo, self.selected = window, None, [None, None]
         self.frame, self.last_packet = -1, None
         self.frozen = None
@@ -962,9 +980,10 @@ class VisionPage(Page):
         coordinates = W.QGridLayout()
         coordinates.setColumnStretch(1, 1)
         self.truth, self.estimate, self.difference, self.norm = (label("—") for _ in range(4))
+        self.confidence = label("—", "muted")
         for i, (caption, widget) in enumerate(zip(
-                ("仿真真值 XYZ（m）", "解算 XYZ（m）", "差值 XYZ（mm）", "差值范数（mm）"),
-                (self.truth, self.estimate, self.difference, self.norm))):
+                ("仿真真值 XYZ（m）", "解算 XYZ（m）", "差值 XYZ（mm）", "差值范数（mm）", "检测置信度"),
+                (self.truth, self.estimate, self.difference, self.norm, self.confidence))):
             coordinates.addWidget(label(caption), i, 0)
             coordinates.addWidget(widget, i, 1)
         self.layout.addLayout(coordinates)
@@ -1052,6 +1071,16 @@ class VisionPage(Page):
         truth = sample.truth_world_m if sample else None
         packet = sample.packet if sample else None
         xyz = packet.get("position_world_m") if packet and packet.get("valid") else None
+        confidence = "—"
+        if packet and packet.get("valid"):
+            scores = {
+                "左目": packet.get("left", {}).get("detection_confidence"),
+                "右目": packet.get("right", {}).get("detection_confidence"),
+                "双目最低": packet.get("confidence", {}).get("detection_pair_min"),
+            }
+            confidence = " · ".join(f"{side} {score:.1%}" for side, score in scores.items()
+                                    if score is not None) or "—"
+        self.confidence.setText(confidence)
         self.truth.setText("—" if truth is None else ", ".join(f"{x:.4f}" for x in truth))
         self.estimate.setText("—" if xyz is None else ", ".join(f"{x:.4f}" for x in xyz))
         if truth is None or xyz is None or sample.error_m is None:
@@ -1088,13 +1117,12 @@ class VisionPage(Page):
         if self.frozen is not None:
             remaining = "右目" if self.selected[0] else "左目" if self.selected[1] else None
             text = f"画面已冻结，请在{remaining}框选同一物体" if remaining else "画面已冻结，拖出选框后松开左键"
-        if sample.images and sample.frame != self.frame and self.frozen is None:
-            for image, rgb, tracks in zip((self.left, self.right), sample.images, sample.rows):
-                image.set_frame(rgb, tracks)
-            self.frame = sample.frame
-            self.displayed = sample
-        elif self.frozen is None and sample.frame == self.frame:
-            self.displayed = sample
+        if self.frozen is None and sample is not self.displayed and sample.images:
+            packet = sample.packet if sample.packet and sample.packet.get("valid") else {}
+            for side, image, rgb, tracks in zip(("left", "right"), (self.left, self.right),
+                                                sample.images, sample.rows):
+                image.set_frame(rgb, tracks, packet.get(side))
+            self.frame, self.displayed = sample.frame, sample
         self._show_coordinates(self.displayed)
         if self.displayed is not None:
             text = f"第 {self.displayed.frame} 帧 · {text}"
