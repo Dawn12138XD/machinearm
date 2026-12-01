@@ -39,11 +39,11 @@
 
 ### PSO 目标球与双目框选
 
-1. 在「空间」页选顶部控制组和 PSO，再选「手动 XYZ」或「仿真小球（真值）」。仿真初始球位于 TCP，直接开始会报告已到达。先改 XYZ，或在三维视口上方选 `XY/XZ/YZ/X/Y/Z`，按住 Ctrl＋鼠标左键拖开该臂目标球，再点「开始跟踪」。跟踪期间可以继续移球。勾选姿态后，Ctrl＋右键横拖绕所选轴或所选平面的法向旋转，也可改 RPY。实机从 XYZ 栏输入目标。[control_arm/pages.py:113](control_arm/pages.py#L113) · [control_arm/viewport.py:178](control_arm/viewport.py#L178)
+1. 在「空间」页选 PSO，再选「手动 XYZ」或「仿真小球（真值）」。默认「视图」模式，双击球选中对应机械臂，Ctrl＋右键在竖直平面拖动，另按 Shift 改在水平面拖动。勾选「使用姿态目标」后用 Ctrl＋左键旋转。切到 `XY/XZ/YZ/X/Y/Z` 时用 Ctrl＋左键沿指定平面或轴平移，Ctrl＋右键横拖绕所选轴或平面的法向旋转。初始球位于 TCP，先拖球或改 XYZ，再点「开始跟踪」。跟踪期间可继续编辑，实机从 XYZ 栏输入目标。[control_arm/pages.py:113](control_arm/pages.py#L113) · [control_arm/viewport.py:215](control_arm/viewport.py#L215)
 2. 查看状态区。「等待关节稳定后重试」表示会停稳后再解最新目标。「本轮逆解未通过」显示实际残差和本轮接受门限。「逆解通过，轨迹被拒绝」时检查间距和限位，再选择目标并开始。超过当前 TCP 的几何外半径时，PSO 可向边界运动，操作球和世界 XYZ 仍显示原目标，稳定后提示「已稳定跟踪超范围目标」并显示实际 TCP 误差。[control_arm/runtime.py:838](control_arm/runtime.py#L838)
 3. 在「视觉」页启动仿真双目，等左右画面出现黄色检测框。按住鼠标左键拖框圈住任一画面的目标并松开，再在另一画面框选同一物体。第一次按下冻结显示的图像对，匹配成功后自动恢复并显示 XYZ。匹配失败可按原因调整选框，点「清除目标」恢复取帧再重选。需要用定位驱动 PSO 时，在空间页选「仿真双目（估计）」并点「开始跟踪」。[control_arm/pages.py:927](control_arm/pages.py#L927) · [control_arm/backend/tracker/service.py:102](control_arm/backend/tracker/service.py#L102)
 
-视口一直嵌在窗口中。左键旋转视角、右键平移视角、滚轮缩放。纯仿真下选择 X/Y/Z 轴或 XY/XZ/YZ 平面，用 Ctrl＋左键拖动目标球。在空间页勾选「使用姿态目标」后，目标球显示姿态三轴。Ctrl＋右键在球附近左右拖动可绕所选世界轴或平面的法向旋转，灵敏度为每像素 0.5°。世界位置保留，RPY 按当前表达参考系刷新。操作手动目标和仿真球共用这一姿态，仿真双目结果保持只读。顶部「停止所有运动」和 Esc 撤销控制权和待发参考。默认双臂各有七个臂关节及一个仿真夹爪旋转轴，实机夹爪显示为虚拟。[control_arm/app.py:84](control_arm/app.py#L84) · [control_arm/viewport.py:9](control_arm/viewport.py#L9) · [control_arm/runtime.py:710](control_arm/runtime.py#L710)
+视口左键旋转视角、右键平移视角、滚轮缩放。选「视图」时使用 MuJoCo 原生透视拖动。指定世界轴或平面时，系统先按球的深度将鼠标位移换成空间位移，再保留选定方向的分量；该模式下旋转灵敏度为 0.5°/像素。旋转保持世界位置，RPY 随表达参考系刷新。顶部「停止所有运动」和 Esc 撤销控制权与待发参考。默认双臂各有七个臂关节和一条仿真夹爪轴，实机夹爪轴显示为虚拟。[control_arm/app.py:167](control_arm/app.py#L167) · [control_arm/viewport.py:319](control_arm/viewport.py#L319) · [control_arm/runtime.py:710](control_arm/runtime.py#L710)
 
 ### 实机连接、标定与存零
 
@@ -93,7 +93,7 @@
 | 功能 | 入口与输入 | 状态、处理、输出与反馈 |
 | --- | --- | --- |
 | 关节、归位、示教、回放 | [pages.py:49](control_arm/pages.py#L49) 关节输入和示教文件，`widgets.py` 关节行 | [runtime.py:551](control_arm/runtime.py#L551) 获取反馈与控制权，`trajectory.py` 生成受限五次参考，`model.py` 按场景筛查碰撞，仿真或 H7 反馈回到关节行。 |
-| PSO 点位和位姿 | [pages.py:113](control_arm/pages.py#L113) XYZ/RPY、来源、TCP， [viewport.py:178](control_arm/viewport.py#L178) 拖球 → `app.py` 提交 | [spatial.py:41](control_arm/spatial.py#L41) 计算几何外半径并封装关节、TCP 和目标快照 → [dual_arm_control.py:105](control_arm/backend/dual_arm_control.py#L105) 暖启动、代价和重试策略 → [trajectory_controller.py:121](control_arm/backend/trajectory_controller.py#L121) 粒子更新和 FK → [runtime.py:838](control_arm/runtime.py#L838) 按径向超出量检查残差，再由 `trajectory.py` 输出经过场景碰撞筛查的五次参考，空间页显示执行状态和实际误差。 |
+| PSO 点位和位姿 | [pages.py:113](control_arm/pages.py#L113) XYZ/RPY、来源、TCP， [viewport.py:215](control_arm/viewport.py#L215) 按透视拖球 → [app.py:251](control_arm/app.py#L251) 提交目标 | [spatial.py:41](control_arm/spatial.py#L41) 计算几何外半径并封装关节、TCP 和目标快照 → [dual_arm_control.py:105](control_arm/backend/dual_arm_control.py#L105) 暖启动、代价和重试策略 → [trajectory_controller.py:121](control_arm/backend/trajectory_controller.py#L121) 粒子更新和 FK → [runtime.py:838](control_arm/runtime.py#L838) 按径向超出量检查残差，再由 `trajectory.py` 输出经过场景碰撞筛查的五次参考，空间页显示执行状态和实际误差。 |
 | PPO/SAC 推理与训练 | [pages.py:113](control_arm/pages.py#L113) 目标与策略包， [training.py:199](control_arm/training.py#L199) 独立训练入口 | [policy.py:117](control_arm/policy.py#L117) 校验模型、TCP 与权重 → `ppo/ppo_agent.py` 或 `sac/sac_agent.py` 的 Actor → `rl_contract.py` 观测与有界动作 → [runtime.py:889](control_arm/runtime.py#L889) 仿真参考与反馈。训练使用 `backend/ppo/train.py` 或 `backend/sac/train.py`，对应 `arm_env.py` 提供环境，`training.py` 评估和导出。 |
 | 双目定位及评估 | [pages.py:927](control_arm/pages.py#L927) 左右 RGB 框选与导出 | `backend/tracker/scene.xml`、`default.yaml` 和 [simulation.py:17](control_arm/backend/tracker/simulation.py#L17) 提供双目图像 → [vision.py:31](control_arm/vision.py#L31) 图像队列与会话 → `service.py` 匹配 YOLO/ByteTrack 与选框，`triangulation.py` 输出世界坐标 → [runtime.py:731](control_arm/runtime.py#L731) 验会话并发布带采集时间的空间目标，`evaluation.py` 生成 CSV/JSON。 |
 | 仿真、场景与固定视口 | [app.py:84](control_arm/app.py#L84) 场景、模式和控制组 | [model.py:337](control_arm/model.py#L337) 装载模型、关节和参考系，`backend/dual_arm_model.py` 组装 `upper_body.xml` 和 `models/arm4/arm4_final_gripper.xml` → [runtime.py:962](control_arm/runtime.py#L962) 积分并读回 qpos/qvel → `viewport.py` 渲染、`pages.py` 显示。 |
@@ -121,4 +121,4 @@
 
 参数及路径见 [control_arm/runtime.py:29](control_arm/runtime.py#L29) · [control_arm/spatial.py:21](control_arm/spatial.py#L21) · [control_arm/trajectory.py:12](control_arm/trajectory.py#L12) · [control_arm/backend/tracker/default.yaml:25](control_arm/backend/tracker/default.yaml#L25) · [根工程算法专章](../README.md#机器人动力学运动学与控制算法)。
 
-在本目录用 t88 运行 `python -m unittest discover -s tests -v`。Qt 用例按双臂空间页按钮和鼠标事件驱动仿真，检查拖球与双目冻结帧配对。PSO 用例验证实际关节运动、范围外轨迹、碰撞拒绝、运动中重定目标和停止丢弃旧请求。串口用例通过模拟链路验证反馈与失效分支。[tests/test_operator_flows.py:44](tests/test_operator_flows.py#L44) · [tests/test_control_arm.py:498](tests/test_control_arm.py#L498) · [tests/test_hardware_interop.py:96](tests/test_hardware_interop.py#L96)
+在本目录用 t88 运行 `python -m unittest discover -s tests -v`。Qt 用例按双臂空间页按钮和鼠标事件驱动仿真，覆盖双击选臂、MuJoCo 水平移动和旋转、近平视角的 XY 拖动、双目冻结帧配对。PSO 用例验证实际关节运动、范围外轨迹、碰撞拒绝、运动中重定目标和停止丢弃旧请求。串口用例通过模拟链路验证反馈与失效分支。[tests/test_operator_flows.py:93](tests/test_operator_flows.py#L93) · [tests/test_control_arm.py:498](tests/test_control_arm.py#L498) · [tests/test_hardware_interop.py:96](tests/test_hardware_interop.py#L96)

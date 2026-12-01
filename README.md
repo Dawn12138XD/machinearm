@@ -284,6 +284,8 @@ $$
 
 PSO 继续用原目标 $p^*$ 算残差和显示目标球，径向超出量 $\Delta$ 只放宽位置接受与到达门限。实际到达还要求可选姿态误差不超过 5°、关节速度不超过 0.07 rad/s 并驻留 0.25 s。超范围时显示稳定跟踪状态及原始误差。[control-arm/control_arm/spatial.py:41](control-arm/control_arm/spatial.py#L41) · [control-arm/control_arm/runtime.py:914](control-arm/control_arm/runtime.py#L914)
 
+视口目标球默认用 MuJoCo 原生透视操纵。指定世界轴或平面时，令 $o$ 为相机位置、$f$ 为相机前向、$a$ 为按下时的球心，令 $d(u)$ 为由视口实际图像区域和相机视锥得到的像素射线。取 $P(u)=o+d(u)\frac{(a-o)\cdot f}{d(u)\cdot f}$，也就是像素射线在固定相机深度上的点。将 $P(u)-P(u_0)$ 投影到所选世界轴后加到 $a$，拖动幅度随透视深度变化，平面近乎侧对相机时也保持有限。[control-arm/control_arm/viewport.py:319](control-arm/control_arm/viewport.py#L319)
+
 代码位置：[`ttt/trajectory_controller.py#L35`](ttt/trajectory_controller.py#L35) 及核心求解器 [`ttt/trajectory_controller.py#L98`](ttt/trajectory_controller.py#L98)
 
 #### 1. 非线性优化数学建模

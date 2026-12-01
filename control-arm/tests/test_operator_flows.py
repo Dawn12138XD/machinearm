@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 
 import numpy as np
-from PySide6 import QtCore as C, QtTest as T, QtWidgets as W
+from PySide6 import QtCore as C, QtGui as G, QtTest as T, QtWidgets as W
 
 from control_arm.app import PAGES, Window
 from control_arm.pages import VisionPage
@@ -50,8 +50,9 @@ class TestOperatorFlows(unittest.TestCase):
         page = window.pages[PAGES[2]]
         start_button = next(button for button in page.findChildren(W.QPushButton)
                             if button.text() == "开始跟踪")
-        self.assertIn("Ctrl＋鼠标左键", page.target_help.text())
+        self.assertIn("Ctrl＋右键", page.target_help.text())
         self.assertTrue(page.target_help.isVisible())
+        window.drag_axis.setCurrentText("XY")
         for group in ("left", "right"):
             with self.subTest(group=group):
                 window.arm.setCurrentIndex(window.arm.findData(group))
@@ -88,6 +89,57 @@ class TestOperatorFlows(unittest.TestCase):
                 self.assertGreater(np.max(abs(np.subtract(arm().actual, initial.actual))), .03)
                 self.assertLess(np.linalg.norm(np.subtract(arm().tcp, arm().target.xyz)), .010)
                 window.group_call("stop")
+
+    def test_perspective_ball_drag_and_native_rotation(self):
+        folder = self.enterContext(TemporaryDirectory())
+        window = Window("dual", page=PAGES[2], archive=Archive(Path(folder)), restore_workspace=False)
+        window.show()
+        self.addCleanup(window.close)
+        viewport = window.viewport
+        self.wait_until(lambda: viewport.renderer and not viewport.pixmap().isNull(),
+                        lambda: str(window.render_error))
+
+        def target():
+            return window.worker.view.arms["right"].manual
+
+        mouse, keys = C.Qt.MouseButton, C.Qt.KeyboardModifier
+        T.QTest.mouseDClick(viewport, mouse.LeftButton, pos=pixel_at(viewport, target().xyz))
+        self.assertEqual(window.group, "right")
+
+        def drag(button, mods, dx, dy):
+            start = pixel_at(viewport, target().xyz)
+            end = start + C.QPoint(dx, dy)
+            T.QTest.mousePress(viewport, button, mods, start)
+            W.QApplication.sendEvent(viewport, G.QMouseEvent(C.QEvent.Type.MouseMove,
+                C.QPointF(end), C.QPointF(viewport.mapToGlobal(end)), mouse.NoButton, button, mods))
+            T.QTest.mouseRelease(viewport, button, mods, end)
+
+        before = np.asarray(target().xyz)
+        drag(mouse.RightButton, keys.ControlModifier | keys.ShiftModifier, 10, -8)
+        self.wait_until(lambda: np.linalg.norm(target().xyz-before) > .002, lambda: str(target().xyz))
+        horizontal = np.asarray(target().xyz)
+        self.assertAlmostEqual(horizontal[2], before[2], places=7)
+        self.assertLess(np.linalg.norm(horizontal-before), .075)
+        drag(mouse.RightButton, keys.ControlModifier, 0, -10)
+        self.wait_until(lambda: abs(target().xyz[2]-horizontal[2]) > .002, lambda: str(target().xyz))
+        np.testing.assert_allclose(target().xyz[:2], horizontal[:2], atol=1e-7)
+
+        point = target().xyz
+        window.group_call("set_target", point, (1., 0., 0., 0.))
+        self.wait_until(lambda: viewport._can_rotate_target(), lambda: str(target()))
+        drag(mouse.LeftButton, keys.ControlModifier, 14, 10)
+        self.wait_until(lambda: target().quaternion != (1., 0., 0., 0.), lambda: str(target()))
+        np.testing.assert_array_equal(target().xyz, point)
+
+        # A nearly edge-on view used to amplify a 12-pixel XY drag.
+        viewport.camera.elevation = .1
+        viewport.draw(window.worker.view)
+        window.drag_axis.setCurrentText("XY")
+        drag(mouse.LeftButton, keys.ControlModifier, 12, 10)
+        self.wait_until(lambda: target().xyz != point, lambda: str(target()))
+        shift = np.subtract(target().xyz, point)
+        self.assertEqual(shift[2], 0.)
+        self.assertLess(np.linalg.norm(shift), .09)
 
     def test_stereo_guides_second_selection_and_clears_closed_frame(self):
         page = VisionPage(SimpleNamespace(call=lambda *args, **kwargs: None))
