@@ -30,7 +30,7 @@ class SimulatedPort:
         self.sent = []
         self.position = [0.] * 7
         self.enabled = [0] * 7
-        self.age_ms = 3
+        self.ages_ms = [3]*7
         self.reply_uid = True
         self.flash = pack("<B7b7f14h", 1, -1, *([1]*6), *([0.]*7), *([-600]*7), *([600]*7))
         self.inject_noise = False
@@ -56,7 +56,7 @@ class SimulatedPort:
             self.rx.extend(self.frame(0xF1, b""))
         elif command == 0x32:
             if self.reply_uid:
-                tail = pack("<7HI", *([self.age_ms]*7), self.identity)
+                tail = pack("<7HI", *self.ages_ms, self.identity)
                 if self.inject_noise:
                     damaged = self.frame(0x84, payload + self.feedback([98.]*7) + tail)
                     self.rx.extend(b"\x00\xaa" + damaged[:-1] + bytes([damaged[-1] ^ 1]))

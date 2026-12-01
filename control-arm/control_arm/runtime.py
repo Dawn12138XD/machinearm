@@ -99,12 +99,14 @@ class ArmView:
     owner: str
     status: str
     connection: str
+    pose_status: str
     tcp: tuple | None
     target: Target | None
     manual: Target | None
     locked: tuple
     device: str | None
     calibration: Calibration | None
+    confirmed: bool
     identity: str | None
     metrics: tuple | None
     algorithm: str
@@ -123,7 +125,6 @@ class View:
     mocap: np.ndarray
     frames: object
     preview_group: str | None
-    visible: tuple
     status: str
 
 
@@ -310,6 +311,7 @@ class Runtime:
             raise ValueError("串口正在释放，请稍后重试")
         if device != arm.device:
             arm.calibration = None
+            self._reset_hardware_pose(arm)
         arm.device, arm.identity = device, expected
         arm.serial = self.serial_factory(port, expected)
 
@@ -331,6 +333,7 @@ class Runtime:
         arm.device = self.archive.save("devices", identity, fields)
         arm.identity = arm.serial.expected_identity = board
         arm.calibration, arm.confirmed = None, False
+        self._reset_hardware_pose(arm)
         self.status = f"已保存设备 {arm.device}"
         return arm.device
 
@@ -343,7 +346,7 @@ class Runtime:
         arm.serial = None
         arm.raw = ()
         arm.confirmed = arm.complete_feedback = False
-        arm.actual = arm.velocity = None
+        arm.actual = arm.velocity = arm.acceleration = arm.previous_sample = None
 
     def load_calibration(self, group, ref):
         arm = self.arms[group]
@@ -353,6 +356,8 @@ class Runtime:
         candidate = Calibration.read(self.archive, ref, self.scene, group, arm.device)
         if candidate.zero_epoch != self._zero_epoch(arm):
             raise ValueError("电机存零已改变角度基准，请重新完整标定")
+        if candidate != arm.calibration:
+            self._reset_hardware_pose(arm)
         arm.calibration = candidate
         arm.confirmed = False
 
@@ -375,7 +380,7 @@ class Runtime:
         path = self.archive.root / "invalidations" / (identifier(arm.identity) + ".txt")
         atomic_write(path, epoch.encode())
         arm.calibration, arm.confirmed = None, False
-        arm.last, arm.actual = None, None
+        self._reset_hardware_pose(arm)
         arm.serial.zero(slot)
         arm.status = "存零已请求。旧映射已失效，请核验回读并重新标定"
 
@@ -494,6 +499,7 @@ class Runtime:
                 if not lo <= candidate.to_model(live[j.motor], j.motor) <= hi:
                     raise ValueError(f"{j.key} 当前姿态越出新标定安全限位")
         ref = self.archive.save("calibrations", arm.device.split("/")[0], fields)
+        self._reset_hardware_pose(arm)
         arm.calibration = Calibration(ref, **fields)
         arm.confirmed = True
         self.finish_calibration()
@@ -535,6 +541,7 @@ class Runtime:
                 raise ValueError(f"{joint.key} 当前角度越出标定有效行程")
         self.stop(group)
         ref = self.archive.save("calibrations", arm.device.split("/")[0], fields)
+        self._reset_hardware_pose(arm)
         arm.calibration = Calibration(ref, **fields)
         arm.confirmed = False
         self.status = f"已导入达妙 Flash 标定 {ref}，请确认本次零位"
@@ -851,6 +858,36 @@ class Runtime:
             return None
         return self.scene.pose(self.data, arm.tcp)
 
+    def _reset_hardware_pose(self, arm):
+        arm.last = arm.actual = arm.velocity = arm.acceleration = arm.previous_sample = None
+        arm.complete_feedback = False
+        for j in arm.axes:
+            self.data.qpos[j.qpos] = self.scene.default_q[j.qpos]
+            self.data.qvel[j.dof] = 0.
+
+    def _pose_status(self, group, arm, q):
+        if self.mode == "simulation":
+            return "仿真姿态"
+        if self.preview_group == group:
+            return "标定预览"
+        if arm.complete_feedback:
+            return "已同步（实体轴）"
+        had_pose = arm.last is not None and np.isfinite(arm.last).any()
+        fallback = "保留最后有效角" if had_pose else "显示模型初始姿态"
+        if not arm.serial or not arm.serial.live:
+            return f"未连接，{fallback}"
+        current = int(np.isfinite(q).sum())
+        if current:
+            axes = sum(j.motor is not None for j in arm.axes)
+            if current == axes:
+                return "轴间反馈时间差过大，姿态未同步"
+            return f"部分同步 {current}/{axes} 轴（其余显示最后有效角或初始角）"
+        if arm.raw and not arm.calibration:
+            return "未加载标定，显示模型初始姿态"
+        if had_pose and arm.raw:
+            return "反馈过期或无效，保留最后有效角"
+        return f"等待有效反馈，{fallback}"
+
     def _refresh_hardware(self, now):
         for arm in self.arms.values():
             count = len(arm.axes)
@@ -1068,12 +1105,9 @@ class Runtime:
 
     def snapshot(self, now=None):
         now = monotonic() if now is None else now
-        arms, visible = {}, []
+        arms = {}
         for group, arm in self.arms.items():
             q, v = self.actual(arm)
-            if (self.mode == "simulation" or self.preview_group == group
-                    or arm.last is not None and np.isfinite(arm.last).any()):
-                visible.append(group)
             last = arm.last if self.mode == "hardware" and arm.last is not None else q
             goal = arm.user_goal if arm.owner in ("空闲", "手动") else arm.active_goal
             if goal is None:
@@ -1085,9 +1119,9 @@ class Runtime:
                 tuple(j.key for j in arm.axes), tuple(self.q0(arm)),
                 tuple(zip(*self.limits(arm)[:2])), tuple(q), tuple(last), tuple(v), tuple(goal),
                 tuple(arm.reference.q), arm.raw, arm.owner, arm.status,
-                arm.serial.status if arm.serial else "未连接",
+                arm.serial.status if arm.serial else "未连接", self._pose_status(group, arm, q),
                 None if tcp is None else tuple(tcp[:3, 3]), target, manual, tuple(arm.locks),
-                arm.device, arm.calibration, self._board(arm), arm.result, arm.algorithm,
+                arm.device, arm.calibration, arm.confirmed, self._board(arm), arm.result, arm.algorithm,
                 self.targets.sources.get(group, "manual"), arm.tcp, arm.policy.reference if arm.policy else None)
         frames = None
         if self.mode == "simulation" or self.feedback_complete():
@@ -1095,7 +1129,7 @@ class Runtime:
             self.frame_history.append(frames)
         model_data = self.preview if self.preview is not None else self.data
         return View(self.session, self.scene, self.mode, arms, immutable(model_data.qpos),
-                    immutable(self.data.mocap_pos), frames, self.preview_group, tuple(visible), self.status)
+                    immutable(self.data.mocap_pos), frames, self.preview_group, self.status)
 
     def frames_at(self, session, timestamp, _request_id=None):
         return self.frame_history.at(session, timestamp)

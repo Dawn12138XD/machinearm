@@ -126,7 +126,6 @@ class Viewport(W.QLabel):
         mj.mj_forward(model, data)
         self.renderer.update_scene(data, camera=self.camera, scene_option=self.options)
         scene = self.renderer.scene
-        invisible = set(view.scene.groups)-set(view.visible)
         highlight = next((j for j in view.scene.registry.joints if j.key == self.highlight_joint), None)
         highlight_body = model.jnt_bodyid[highlight.id] if highlight is not None else -1
         collision_geoms = (set(view.scene.collision_pairs.ravel()) if self.collision_overlay
@@ -137,9 +136,7 @@ class Viewport(W.QLabel):
                 continue
             body = model.body(model.geom_bodyid[geom.objid]).name
             if (body == "target_point" or body in view.scene.inactive_markers
-                    or (view.mode == "hardware" and "target" in body)
-                    or (invisible and any(j.group in invisible and model.jnt_bodyid[j.id] == model.geom_bodyid[geom.objid]
-                                          for j in view.scene.registry.joints))):
+                    or (view.mode == "hardware" and "target" in body)):
                 geom.rgba[:] = 0
             elif geom.objid in collision_geoms:
                 geom.rgba[:] = [1., .40, .09, .52]
@@ -151,7 +148,7 @@ class Viewport(W.QLabel):
         if self.axes:
             self._axes(scene, np.zeros(3), np.eye(3), .13)
             group = self.group if self.group in view.arms else next(iter(view.arms))
-            if group in view.visible:
+            if view.mode == "simulation" or view.preview_group == group or view.arms[group].tcp is not None:
                 for j in view.scene.axes[group]:
                     body = int(model.jnt_bodyid[j.id])
                     self._axes(scene, data.xpos[body], data.xmat[body].reshape(3, 3), .035)
@@ -305,7 +302,7 @@ class Viewport(W.QLabel):
             return
         origin, ray = self._ray(event.position())
         hits = []
-        for group in self.view.visible:
+        for group in self.view.arms:
             target = self._manual_target(group)
             if target:
                 offset = np.asarray(target.xyz) - origin

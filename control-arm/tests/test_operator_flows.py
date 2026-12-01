@@ -7,14 +7,27 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import mujoco as mj
 import numpy as np
 from PySide6 import QtCore as C, QtGui as G, QtTest as T, QtWidgets as W
 
 from control_arm.app import PAGES, Window
+from control_arm.model import Scene
 from control_arm.pages import VisionPage
 from control_arm.records import Archive
 from control_arm.vision import VisionView
 from test_hardware_interop import SimulatedPort
+
+
+def save_arm_profile(archive, scene, group, name, uid, port):
+    signature = scene.registry.signature(group)
+    device = archive.save("devices", name, dict(identity=uid, group=group, port_hint=port,
+                          protocol="h7-timed-2", model_ref=scene.model_ref, signature=signature))
+    calibration = archive.save("calibrations", name, dict(device=device, group=group,
+                               model_ref=scene.model_ref, joint_sig=signature, q0=[0.]*7, m0=[0.]*7,
+                               direction=[1]*7, ratio=[1.]*7, motor_min=[-60.]*7, motor_max=[60.]*7,
+                               margin=[.02]*7))
+    return device, calibration
 
 
 def pixel_at(viewport, point):
@@ -47,6 +60,108 @@ class TestOperatorFlows(unittest.TestCase):
                 return
             T.QTest.qWait(15)
         self.fail(detail())
+
+    def test_existing_single_arm_profile_connects_loads_enables_and_requires_reconfirmation(self):
+        archive = Archive(Path(self.enterContext(TemporaryDirectory())))
+        scene = Scene("arm4", archive)
+        device, calibration = save_arm_profile(archive, scene, "arm", "h7-com11", "0000002A", "COM11")
+        save_arm_profile(archive, Scene("dual", archive), "left", "dual-left", "0000005B", "COM22")
+        board = SimulatedPort(42)
+        board.position[0] = .5
+        link = self.enterContext(patch("serial.Serial", return_value=board))
+        window = Window("arm4", mode="hardware", page="硬件", archive=archive, restore_workspace=False)
+        self.addCleanup(window.close)
+        window.show()
+        hardware = window.pages["硬件"]
+
+        def click(text):
+            button = next(b for b in hardware.findChildren(W.QPushButton) if b.text() == text)
+            T.QTest.mouseClick(button, C.Qt.MouseButton.LeftButton)
+
+        self.assertEqual((hardware.device.count(), hardware.calib.count()), (2, 2))
+        self.assertEqual((hardware.device.currentData(), hardware.calib.currentData()), (device, calibration))
+        self.assertEqual(hardware.port.currentText().split(" · ")[0], "COM11")
+        self.assertFalse(link.called)
+        click("连接并读取反馈")
+        self.wait_until(lambda: "当前连接只读" in hardware.state.text(), hardware.state.text)
+        self.assertIsNone(window.worker.view.arms["arm"].calibration)
+        self.assertIn("未加载标定", window.pose_status.text())
+        with patch("control_arm.pages.confirm", return_value=True):
+            hardware.axis.setCurrentIndex(1)
+            click("使能")
+            self.wait_until(lambda: "确认实机标定" in window.notice_label.text(), window.notice_label.text)
+            click("加载")
+            self.wait_until(lambda: "已同步" in window.pose_status.text(), window.pose_status.text)
+            self.assertFalse(any(cmd == 0x2B for cmd, _ in board.sent))
+            click("确认本次零位")
+            self.wait_until(lambda: window.worker.view.arms["arm"].confirmed, hardware.state.text)
+            click("使能")
+            self.wait_until(lambda: hardware.raw.item(0, 5).text() == "1", hardware.state.text)
+            click("失能")
+            self.wait_until(lambda: hardware.raw.item(0, 5).text() == "0", hardware.state.text)
+            click("断开")
+            self.wait_until(lambda: board.closed and "未连接" in window.pose_status.text(), window.pose_status.text)
+            reopened = SimulatedPort(42)
+            link.return_value = reopened
+            click("连接并读取反馈")
+            self.wait_until(lambda: "已同步" in window.pose_status.text(), window.pose_status.text)
+            self.assertFalse(window.worker.view.arms["arm"].confirmed)
+            click("使能")
+            self.wait_until(lambda: "确认实机标定" in window.notice_label.text(), window.notice_label.text)
+            self.assertFalse(any(cmd == 0x2B for cmd, _ in reopened.sent))
+
+    def test_dual_hardware_draws_both_arms_and_marks_unavailable_poses(self):
+        archive = Archive(Path(self.enterContext(TemporaryDirectory())))
+        save_arm_profile(archive, Scene("arm4", archive), "arm", "single", "0000002A", "COM801")
+        device, _ = save_arm_profile(archive, Scene("dual", archive), "left", "left", "0000002A", "COM801")
+        board = SimulatedPort(42)
+        board.position[0] = .5
+        self.enterContext(patch("serial.Serial", return_value=board))
+        window = Window("dual", mode="hardware", page="硬件", archive=archive, restore_workspace=False)
+        self.addCleanup(window.close)
+        window.show()
+        viewport = window.viewport
+        self.wait_until(lambda: viewport.renderer and not viewport.pixmap().isNull(),
+                        lambda: str(window.render_error))
+        view = window.worker.view
+        model = view.scene.model
+        rendered = viewport.renderer.scene
+        opaque_bodies = {int(model.geom_bodyid[g.objid]) for g in rendered.geoms[:rendered.ngeom]
+                         if g.objtype == mj.mjtObj.mjOBJ_GEOM and g.rgba[3] > 0.}
+        for group in ("left", "right"):
+            bodies = {int(model.jnt_bodyid[j.id]) for j in view.scene.axes[group]}
+            self.assertTrue(bodies & opaque_bodies, group)
+        self.assertEqual(window.pose_status.text().count("未连接，显示模型初始姿态"), 2)
+
+        hardware = window.pages["硬件"]
+        self.assertEqual((hardware.device.count(), hardware.device.currentData()), (2, device))
+        hardware.connect()
+        self.wait_until(lambda: "当前连接只读" in hardware.state.text(), hardware.state.text)
+        hardware.load()
+        self.wait_until(lambda: "左臂 · 已同步" in window.pose_status.text(), window.pose_status.text)
+        self.assertIn("右臂 · 未连接，显示模型初始姿态", window.pose_status.text())
+        self.assertIsNone(window.worker.view.frames)
+        left_axis = view.scene.axes["left"][0].qpos
+        self.assertAlmostEqual(window.worker.view.qpos[left_axis], np.deg2rad(.5))
+
+        board.ages_ms = [600, *([3]*6)]
+        self.wait_until(lambda: "左臂 · 部分同步 6/7" in window.pose_status.text(), window.pose_status.text)
+        board.ages_ms = [600]*7
+        self.wait_until(lambda: "左臂 · 反馈过期或无效" in window.pose_status.text(), window.pose_status.text)
+        self.assertAlmostEqual(window.worker.view.qpos[left_axis], np.deg2rad(.5))
+        board.ages_ms = [3]*7
+        self.wait_until(lambda: "左臂 · 已同步" in window.pose_status.text(), window.pose_status.text)
+        with patch("control_arm.pages.confirm", return_value=True):
+            hardware.confirm()
+        self.wait_until(lambda: window.worker.view.arms["left"].confirmed, hardware.state.text)
+        window.group_call("set_joint", 0, 1.)
+        self.wait_until(lambda: "实体臂需要新鲜反馈" in window.notice_label.text(), window.notice_label.text)
+        self.assertFalse(any(cmd == 0x2A for cmd, _ in board.sent))
+        window.group_call("disconnect")
+        self.wait_until(lambda: "左臂 · 未连接，保留最后有效角" in window.pose_status.text(), window.pose_status.text)
+        window.select_ball("right")
+        self.wait_until(lambda: hardware.device.count() == 1, hardware.state.text)
+        self.assertIsNone(hardware.calib.currentData())
 
     def test_hardware_window_imports_flash_and_displays_serial_joint_angle(self):
         folder = self.enterContext(TemporaryDirectory())

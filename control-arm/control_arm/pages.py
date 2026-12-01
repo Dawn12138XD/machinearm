@@ -4,6 +4,7 @@ from queue import Empty
 
 import numpy as np
 import pyqtgraph as pg
+import yaml
 from scipy.spatial.transform import Rotation
 from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 
@@ -270,11 +271,12 @@ class SpatialPage(Page):
 
 class HardwarePage(Page):
     def __init__(self, window):
-        super().__init__("硬件管理", "每只实体臂使用独立 COM 和板卡身份。连接先读取状态，须分别绑定设备与标定。")
+        super().__init__("硬件管理", "先选择与实体臂相符的场景。单台 arm4 用菜单 4 → 1，双臂分别选择左、右臂及各自 COM。")
         self.window = window
+        self.binding = None
         self.port, self.device, self.calib = W.QComboBox(), W.QComboBox(), W.QComboBox()
         self.port.setEditable(True)
-        self.device.activated.connect(self.port_hint)
+        self.device.currentIndexChanged.connect(self.select_device)
         self.layout.addLayout(row(label("串口"), self.port, button("刷新", self.ports)))
         self.layout.addLayout(row(label("设备档案"), self.device, button("刷新档案", self.archives)))
         self.layout.addLayout(row(button("连接并读取反馈", self.connect, True),
@@ -299,27 +301,58 @@ class HardwarePage(Page):
         self.finish()
 
     def ports(self):
-        current = self.port.currentText()
+        current = self.port.currentText().split(" · ", 1)[0].strip().upper()
         ports = list_serial_ports()
         choices(self.port, [(name + (" · 控制板" if match else ""), name)
-                            for name, (_, match) in ports.items()])
-        if current and not any(current.startswith(p) for p in ports):
+                            for name, (_, match) in ports.items()], current)
+        if current and current not in ports:
             self.port.setEditText(current)
 
+    def compatible_archives(self, kind, fields):
+        archive = self.window.archive
+        matches = []
+        for ref in archive.list(kind):
+            try:
+                metadata, _ = archive.load(kind, ref)
+                if all(metadata[key] == value for key, value in fields.items()):
+                    matches.append(ref)
+            except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as error:
+                self.window.notice(f"档案 {ref} 读取失败：{error}")
+        return matches
+
     def archives(self):
-        for box, kind, first in ((self.device, "devices", "新设备／只读"),
-                                 (self.calib, "calibrations", "选择标定版本")):
-            current = item_value(box)
-            choices(box, [(first, None), *[(r, r) for r in self.window.archive.list(kind)]], current)
+        device = item_value(self.device)
+        self.refresh_archives(device, item_value(self.calib))
+        if item_value(self.device) != device:
+            self.port_hint()
+
+    def refresh_archives(self, device, calibration):
+        scene, group = self.binding
+        refs = self.compatible_archives("devices", {"model_ref": scene.model_ref, "group": group,
+                                                     "signature": scene.registry.signature(group)})
+        choices(self.device, [("新设备／只读", None), *[(r, r) for r in refs]],
+                device if device in refs else refs[0] if len(refs) == 1 else None)
+        self.calibrations(calibration)
+
+    def calibrations(self, selected=None):
+        scene, group = self.binding
+        device = item_value(self.device)
+        refs = self.compatible_archives("calibrations", {"model_ref": scene.model_ref, "group": group,
+                      "joint_sig": scene.registry.signature(group), "device": device}) if device else []
+        choices(self.calib, [("选择标定版本", None), *[(r, r) for r in refs]],
+                selected if selected in refs else refs[0] if len(refs) == 1 else None)
+
+    def select_device(self):
+        self.port_hint()
+        self.calibrations()
 
     def bind(self, view, group):
+        self.binding = view.scene, group
         self.ports()
-        self.archives()
         saved = self.window.requested_workspace
-        with silent(self.device, self.calib):
-            select_value(self.device, view.arms[group].device or saved.get("devices", {}).get(group))
-            selected = view.arms[group].calibration
-            select_value(self.calib, selected.ref if selected else saved.get("calibrations", {}).get(group))
+        arm = view.arms[group]
+        self.refresh_archives(arm.device or saved.get("devices", {}).get(group),
+                              arm.calibration.ref if arm.calibration else saved.get("calibrations", {}).get(group))
         self.port_hint()
         choices(self.axis, [("全部实体轴", None)]+[(j.key, i) for i, j in enumerate(
             view.scene.axes[group]) if j.motor is not None])
@@ -337,12 +370,23 @@ class HardwarePage(Page):
                     self.port.setCurrentIndex(index)
                 else:
                     self.port.setEditText(port)
-        except (OSError, ValueError, KeyError) as error:
+        except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as error:
             self.window.notice(error)
 
     def refresh(self, view, group):
         arm = view.arms[group]
-        self.state.setText(f"{arm.connection}  ·  板卡 {arm.identity or '—'}  ·  档案 {arm.device or '—'}\n{arm.status}")
+        hint = "选择 COM 和设备档案，再点击「连接并读取反馈」。"
+        if arm.identity:
+            if not arm.device:
+                hint = "当前连接只读。已有档案请选择后重新连接，新设备可登记当前板卡。"
+            elif not arm.calibration:
+                hint = "当前连接只读。选择标定版本并点击「加载」，或前往标定页。"
+            elif not arm.confirmed:
+                hint = "保持实体轴静止、失能，核对后点击「确认本次零位」。"
+            else:
+                hint = "本次零位已确认。选择实体轴后点击「使能」，在下表核对状态。"
+        self.state.setText(f"{arm.connection}  ·  板卡 {arm.identity or '—'}  ·  档案 {arm.device or '—'}\n"
+                           f"{arm.status}\n{hint}")
         for i in range(7):
             state = arm.raw[i] if i < len(arm.raw) else None
             fields = (f"J{i+1}", *((

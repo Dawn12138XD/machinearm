@@ -176,6 +176,8 @@ class Window(W.QMainWindow):
         axis.setChecked(True)
         axis.toggled.connect(lambda value: setattr(self.viewport, "axes", value))
         view_layout.addLayout(row(label("三维视口"), self.drag_axis, axis, button("复位视角", self.viewport.home)))
+        self.pose_status = label("", "muted")
+        view_layout.addWidget(self.pose_status)
         view_layout.addWidget(self.viewport, 1)
         split.addWidget(left)
         self.stack = W.QStackedWidget()
@@ -369,7 +371,7 @@ class Window(W.QMainWindow):
         candidate = {g: SimpleNamespace(tcp_key=next(iter(scene.tcps[g]), None),
                                          manual=None, target=None) for g in scene.groups}
         return replace(view, session=f"preview-{id(scene)}", scene=scene,
-                       mode="simulation", visible=scene.groups, qpos=immutable(scene.data.qpos),
+                       mode="simulation", qpos=immutable(scene.data.qpos),
                        mocap=immutable(scene.data.mocap_pos), arms=candidate)
 
     def refresh(self):
@@ -396,6 +398,11 @@ class Window(W.QMainWindow):
         status = view.arms[group].connection if view.mode == "hardware" else view.arms[group].owner
         self.scene_label.setText(f"{view.scene.name}  /  {status}{preview}")
         self.scene_label.setToolTip(view.status)
+        show_pose_status = view.mode == "hardware" and self.preview_model is None
+        self.pose_status.setVisible(show_pose_status)
+        if show_pose_status:
+            self.pose_status.setText("\n".join(f"{GROUP_LABELS.get(g, g)} · {arm.pose_status}"
+                                              for g, arm in view.arms.items()))
         active = PAGES[max(0, self.stack.currentIndex())]
         now = monotonic()
         vision = self.pages["视觉"]
