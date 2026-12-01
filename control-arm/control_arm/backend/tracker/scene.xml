@@ -1,0 +1,10 @@
+<mujoco model="stereo_tracker">
+  <include file="../upper_body.xml"/>
+  <worldbody>
+    <body name="target" mocap="true" pos="1.58 -.09 .61">
+      <geom name="stereo_ball" type="sphere" size=".13" rgba="1 .83 .035 1"
+            contype="0" conaffinity="0"/>
+      <site name="target_center" size=".001" rgba="0 0 0 0"/>
+    </body>
+  </worldbody>
+</mujoco>

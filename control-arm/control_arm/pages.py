@@ -874,6 +874,7 @@ class FrameImage(W.QLabel):
         self.setAlignment(C.Qt.AlignmentFlag.AlignCenter)
         self.setMinimumSize(230, 150)
         self.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Ignored)
+        self.canvas = None
         self.start, self.original = None, None
         self.band = W.QRubberBand(W.QRubberBand.Shape.Rectangle, self)
 
@@ -892,11 +893,30 @@ class FrameImage(W.QLabel):
                 brush.drawText(C.QPointF(x+2, max(12., y-4)), str(track["track_id"]))
         finally:
             brush.end()
-        self.setPixmap(canvas.scaled(self.size(), C.Qt.AspectRatioMode.KeepAspectRatio,
-                                     C.Qt.TransformationMode.SmoothTransformation))
+        self.canvas = canvas
+        self._scale_image()
+
+    def _scale_image(self):
+        if self.canvas is None or self.width() <= 0:
+            return
+        pixmap = self.canvas.scaledToWidth(self.width(), C.Qt.TransformationMode.SmoothTransformation)
+        height = max(150, pixmap.height())
+        if height != self.minimumHeight():
+            self.setFixedHeight(height)
+        self.setPixmap(pixmap)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._scale_image()
+
+    def _image_bounds(self):
+        px = self.pixmap()
+        return C.QRectF((self.width()-px.width())/2, (self.height()-px.height())/2,
+                        px.width(), px.height())
 
     def mousePressEvent(self, event):
-        if self.original is not None and event.button() == C.Qt.MouseButton.LeftButton:
+        if (self.canvas is not None and event.button() == C.Qt.MouseButton.LeftButton
+                and self._image_bounds().contains(event.position())):
             self.start = event.position().toPoint()
             self.began.emit()
             self.band.setGeometry(C.QRect(self.start, self.start))
@@ -909,49 +929,65 @@ class FrameImage(W.QLabel):
     def mouseReleaseEvent(self, event):
         if self.start is None or event.button() != C.Qt.MouseButton.LeftButton:
             return
-        region = C.QRect(self.start, event.position().toPoint()).normalized()
+        bounds = self._image_bounds()
+        region = C.QRectF(C.QPointF(self.start), event.position()).normalized().intersected(bounds)
         self.band.hide()
         self.start = None
-        px = self.pixmap()
-        f = self.original[0]/px.width()
-        dx, dy = (self.width()-px.width())/2, (self.height()-px.height())/2
+        f = self.original[0]/bounds.width()
         if region.width() > 3 and region.height() > 3:
-            self.roi.emit(((region.x()-dx)*f, (region.y()-dy)*f, region.width()*f, region.height()*f))
+            self.roi.emit(((region.x()-bounds.x())*f, (region.y()-bounds.y())*f,
+                           region.width()*f, region.height()*f))
 
     def reset(self):
-        self.start = self.original = None
+        self.start = self.original = self.canvas = None
         self.band.hide()
         self.setText(self.accessibleName())
+        self.setFixedHeight(150)
 
 
 class VisionPage(Page):
     def __init__(self, window):
-        super().__init__("视觉感知", "启动仿真双目，等左右画面出现黄色检测框。"
-                         "按住鼠标左键，在任一画面拖框圈住目标后松开，再在另一画面框选同一物体。"
-                         "第一次按下会冻结双目画面，匹配成功后自动恢复。选错时点「清除目标」后重选。")
+        super().__init__("视觉感知", "在左侧三维视口按 Ctrl＋右键拖动黄色感知球，加 Shift 在水平面移动。"
+                         "等上下两幅画面出现检测框后，用鼠标左键分别框住同一个球。"
+                         "第一次框选冻结画面，匹配成功后恢复。选错或丢失时点「清除目标」重选。")
         self.window, self.stereo, self.selected = window, None, [None, None]
         self.frame, self.last_packet = -1, None
         self.frozen = None
+        self.displayed = None
         self.message = label("尚未启动")
         self.layout.addLayout(row(button("启动仿真双目", self.start, True),
                                   button("暂停／恢复", self.pause), button("清除目标", self.clear),
                                   button("关闭双目", self.stop), button("导出定位评估", self.export)))
+        self.layout.addWidget(self.message)
+        coordinates = W.QGridLayout()
+        coordinates.setColumnStretch(1, 1)
+        self.truth, self.estimate, self.difference, self.norm = (label("—") for _ in range(4))
+        for i, (caption, widget) in enumerate(zip(
+                ("仿真真值 XYZ（m）", "解算 XYZ（m）", "差值 XYZ（mm）", "差值范数（mm）"),
+                (self.truth, self.estimate, self.difference, self.norm))):
+            coordinates.addWidget(label(caption), i, 0)
+            coordinates.addWidget(widget, i, 1)
+        self.layout.addLayout(coordinates)
         self.left, self.right = FrameImage("左目 RGB"), FrameImage("右目 RGB")
         for i, image in enumerate((self.left, self.right)):
             image.roi.connect(lambda roi, k=i: self.select(k, roi))
             image.began.connect(self.freeze)
-        self.layout.addLayout(row(self.left, self.right))
-        self.layout.addWidget(self.message)
+            self.layout.addWidget(label(image.accessibleName(), "muted"))
+            self.layout.addWidget(image)
         self.finish()
         self.publish_group = None
 
     def start(self):
         from .vision import Stereo
-        if self.window.worker.view.mode != "simulation":
+        view = self.window.worker.view
+        if view.mode != "simulation":
             self.window.notice("此入口提供仿真双目，实机无标定相机输入")
             return
+        if view.scene.stereo_mocap is None or view.preview_group is not None:
+            self.window.notice("请加载内置双臂仿真场景并退出标定预览")
+            return
         if self.stereo is None:
-            self.stereo = Stereo()
+            self.stereo = Stereo(view)
             self.publish_group = self.window.group
 
     def stop(self):
@@ -960,10 +996,12 @@ class VisionPage(Page):
             self.stereo = None
         self.frame, self.last_packet = -1, None
         self.frozen = None
+        self.displayed = None
         self.selected = [None, None]
         for image in (self.left, self.right):
             image.reset()
         self.message.setText("双目已关闭")
+        self._show_coordinates(None)
 
     def freeze(self):
         if self.stereo and self.frame >= 0 and self.frozen is None:
@@ -1005,16 +1043,32 @@ class VisionPage(Page):
 
     def bind(self, view, group):
         if self.stereo:
-            if view.mode != "simulation":
+            if view.mode != "simulation" or view.session != self.stereo.session:
                 self.stop()
             elif group != self.publish_group:
                 self.publish_group, self.last_packet = group, None
+
+    def _show_coordinates(self, sample):
+        truth = sample.truth_world_m if sample else None
+        packet = sample.packet if sample else None
+        xyz = packet.get("position_world_m") if packet and packet.get("valid") else None
+        self.truth.setText("—" if truth is None else ", ".join(f"{x:.4f}" for x in truth))
+        self.estimate.setText("—" if xyz is None else ", ".join(f"{x:.4f}" for x in xyz))
+        if truth is None or xyz is None or sample.error_m is None:
+            self.difference.setText("—")
+            self.norm.setText("—")
+        else:
+            self.difference.setText(", ".join(f"{1000*x:+.1f}" for x in np.subtract(xyz, truth)))
+            self.norm.setText(f"{1000*sample.error_m:.1f}")
 
     def refresh(self, view, group, *, draw=True):
         if not self.stereo:
             return
         stereo = self.stereo
-        stereo.qpos = view.qpos if view.scene.name == "dual" else None
+        if view.session != stereo.session:
+            return
+        if view.preview_group is None:
+            stereo.snapshot = view
         sample = stereo.view
         if sample.frame != self.last_packet and sample.packet:
             self.last_packet = sample.frame
@@ -1022,22 +1076,26 @@ class VisionPage(Page):
                              latest=("stereo", group))
         if not draw:
             return
-        packet = sample.packet
-        xyz = packet.get("position_world_m") if packet else None
         text = {
             "WAIT_SELECTION": "等待框选",
+            "TRACKING": "配对成功，正在跟踪",
+            "VALID": "定位成功",
+            "LOST": "跟踪丢失，等待目标回到画面",
+            "INVALID_GEOMETRY": "双目几何质量检查未通过",
             "NO_UNAMBIGUOUS_PAIR": "未匹配到同一物体，请清除目标后重新框选左右检测框",
             "STALE_FRAME": "图像已过期，请清除目标后等新画面再框选",
         }.get(sample.status, sample.status)
-        if xyz is not None:
-            text += " · XYZ (m) " + ", ".join(f"{x:.4f}" for x in xyz)
         if self.frozen is not None:
             remaining = "右目" if self.selected[0] else "左目" if self.selected[1] else None
             text = f"画面已冻结，请在{remaining}框选同一物体" if remaining else "画面已冻结，拖出选框后松开左键"
-        if sample.error_m is not None:
-            text += f" · 仿真真值评估 {sample.error_m*1000:.1f} mm"
-        self.message.setText(text)
         if sample.images and sample.frame != self.frame and self.frozen is None:
             for image, rgb, tracks in zip((self.left, self.right), sample.images, sample.rows):
                 image.set_frame(rgb, tracks)
             self.frame = sample.frame
+            self.displayed = sample
+        elif self.frozen is None and sample.frame == self.frame:
+            self.displayed = sample
+        self._show_coordinates(self.displayed)
+        if self.displayed is not None:
+            text = f"第 {self.displayed.frame} 帧 · {text}"
+        self.message.setText(text)

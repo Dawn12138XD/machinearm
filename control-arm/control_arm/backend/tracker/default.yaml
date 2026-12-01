@@ -1,0 +1,25 @@
+schema_version: '1.0'
+camera:
+  width: 1280
+  height: 720
+  target_pair_fps: 30
+tracking:
+  weights: models/yolo11n.pt
+  tracker: bytetrack.yaml
+  device: cpu
+  tracker_confidence_min: 0.12
+  detection_confidence_min: 0.3
+  selection_iou_min: 0.3
+  reacquire:
+    confirm_frames: 2
+    base_gate_m: 0.08
+    max_speed_m_s: 1.0
+    max_gate_m: 0.45
+  sphere:
+    class_ids: [32, 49]
+    radius_m: 0.13
+quality:
+  disparity_min_px: 2.0
+  vertical_residual_max_px: 3.0
+  depth_range_m: [0.3, 5.0]
+  max_age_ms: 350

@@ -739,6 +739,15 @@ class Runtime:
                                            packet["capture_monotonic_ns"]/1e9, target,
                                            capture_frame=packet["coordinate_frame"], capture_id=packet["frame_id"]))
 
+    def edit_vision_ball(self, session, xyz):
+        marker = self.scene.stereo_mocap
+        if session != self.session or self.mode != "simulation" or marker is None:
+            return
+        xyz = np.asarray(xyz, dtype=float)
+        if xyz.shape != (3,) or not np.isfinite(xyz).all():
+            raise ValueError("感知球位置无效")
+        self.data.mocap_pos[marker] = xyz
+
     def set_tcp(self, group, key):
         self.stop(group)
         arm = self.arms[group]

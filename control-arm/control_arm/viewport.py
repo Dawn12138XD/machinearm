@@ -11,13 +11,15 @@ import mujoco as mj
 import numpy as np
 from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 
+from .backend.tracker.simulation import BALL_BODY, BALL_GEOM
+
 VIEW_MODE = "视图"
 
 
 @dataclass
 class BallDrag:
     session: str
-    group: str
+    group: str | None  # None selects the vision sphere
     anchor: np.ndarray
     pixel: C.QPointF
     mode: str
@@ -29,6 +31,7 @@ class Viewport(W.QLabel):
     targetSelected = C.Signal(str)
     targetMoved = C.Signal(str, str, object)
     targetRotated = C.Signal(str, str, object)
+    visionBallMoved = C.Signal(str, object)
     tcpDraftMoved = C.Signal(object, object)
     assemblyDraftMoved = C.Signal(object, object)
 
@@ -52,11 +55,21 @@ class Viewport(W.QLabel):
         self.drag_axis = VIEW_MODE
         self.drag = self.previous = self.render_key = None
         self.selected_ball = None
+        self.saved_view = None
+        self.vision_view = False
         self.tcp_drag = self.tcp_drag_pose = None
         self.target_rotation = None
 
     def home(self):
         scene = self.view.scene if self.view is not None else None
+        if self.vision_view and scene is not None and scene.stereo_mocap is not None:
+            view = self.live_view()
+            ball = view.mocap[scene.stereo_mocap] if view.session == self.view.session else self.view.mocap[scene.stereo_mocap]
+            base = np.array([.08, 0., .45])
+            self.camera.lookat[:] = (ball+base)/2
+            self.camera.distance = max(2.45, 1.65*np.linalg.norm(ball-base)+.4)
+            self.camera.azimuth, self.camera.elevation = 132., -20.
+            return
         dual = scene is not None and len(scene.groups) == 2
         self.camera.lookat[:] = [.08, 0, .53] if dual else [.05, 0, .49]
         self.camera.distance = 1.95 if dual else 1.65
@@ -64,6 +77,21 @@ class Viewport(W.QLabel):
             self.camera.lookat[:] = scene.model.stat.center
             self.camera.distance = max(.25, 1.7*scene.model.stat.extent)
         self.camera.azimuth, self.camera.elevation = 142., -18.
+
+    def show_vision(self, enabled):
+        if enabled == self.vision_view:
+            return
+        self.vision_view = enabled
+        if enabled:
+            if self.view is not None:
+                self.saved_view = (self.camera.lookat.copy(), self.camera.distance,
+                                   self.camera.azimuth, self.camera.elevation)
+            self.home()
+        elif self.saved_view is not None:
+            self.camera.lookat[:], self.camera.distance, self.camera.azimuth, self.camera.elevation = self.saved_view
+            self.saved_view = None
+        else:
+            self.home()
 
     def close_renderer(self):
         if self.renderer:
@@ -77,6 +105,7 @@ class Viewport(W.QLabel):
                              and self.view.scene.name == view.scene.name)
             self.view = view
             if not retain_camera:
+                self.saved_view = None
                 self.home()
             self.drag = self.tcp_drag = self.tcp_drag_pose = None
             self.target_rotation = None
@@ -212,6 +241,24 @@ class Viewport(W.QLabel):
         arm = view.arms.get(group) if view.session == self.view.session else None
         return arm.manual if arm is not None and arm.source != "stereo" else None
 
+    def _vision_ball(self):
+        view = self.live_view()
+        marker = view.scene.stereo_mocap
+        if view.session == self.view.session and view.mode == "simulation" and marker is not None:
+            return view.mocap[marker]
+        return None
+
+    def _start_native_drag(self, event, body, anchor, group, quaternion=None):
+        model = self.view.scene.model
+        pert = mj.MjvPerturb()
+        pert.select = model.body(body).id
+        mj.mjv_initPerturb(model, self.render_data, self.renderer.scene, pert)
+        pert.refpos[:] = pert.refselpos[:] = anchor
+        if quaternion is not None:
+            pert.refquat[:] = quaternion
+        self.drag = BallDrag(self.view.session, group, anchor, event.position(),
+                             VIEW_MODE, quaternion is not None, pert)
+
     def mousePressEvent(self, event):
         self.previous = event.position()
         if not self.renderer or self.view.mode != "simulation":
@@ -222,27 +269,29 @@ class Viewport(W.QLabel):
         if gizmo:
             self._press_gizmo(event, gizmo[1])
             return
+        origin, ray = self._ray(event.position())
+        left, right = C.Qt.MouseButton.LeftButton, C.Qt.MouseButton.RightButton
+        ball = self._vision_ball()
+        if ball is not None and np.dot(ball-origin, ray) > 0.:
+            radius = self.view.scene.model.geom(BALL_GEOM).size[0]
+            if np.linalg.norm(np.cross(ball-origin, ray)) <= radius:
+                if event.button() == right:
+                    self._start_native_drag(event, BALL_BODY, ball, None)
+                    return
+                if event.button() == left and self.drag_axis != VIEW_MODE:
+                    self.drag = BallDrag(self.view.session, None, ball, event.position(),
+                                         self.drag_axis, False)
+                    return
         target = self._manual_target(self.group)
         if not target:
             return
         anchor = np.asarray(target.xyz)
-        origin, ray = self._ray(event.position())
         if (self.selected_ball != self.group
                 and np.linalg.norm(np.cross(anchor-origin, ray)) > .085):
             return
-        left, right = C.Qt.MouseButton.LeftButton, C.Qt.MouseButton.RightButton
         if self.drag_axis == VIEW_MODE and event.button() in (left, right):
-            rotating = event.button() == left and self._can_rotate_target()
-            pert = mj.MjvPerturb()
-            scene = self.view.scene
-            pert.select = scene.model.body(scene.markers[self.group]).id
-            mj.mjv_initPerturb(scene.model, self.render_data, self.renderer.scene, pert)
-            pert.refpos[:] = anchor
-            pert.refselpos[:] = anchor
-            if rotating:
-                pert.refquat[:] = target.quaternion
-            self.drag = BallDrag(self.view.session, self.group, anchor, event.position(),
-                                 VIEW_MODE, rotating, pert)
+            quaternion = target.quaternion if event.button() == left and self._can_rotate_target() else None
+            self._start_native_drag(event, self.view.scene.markers[self.group], anchor, self.group, quaternion)
         elif event.button() == left:
             self.drag = BallDrag(self.view.session, self.group, anchor, event.position(),
                                  self.drag_axis, False)
@@ -318,7 +367,9 @@ class Viewport(W.QLabel):
 
     def _move_ball(self, event):
         drag = self.drag
-        if drag.session != self.view.session or drag.group != self.group or not self._manual_target(drag.group):
+        available = (self._vision_ball() is not None if drag.group is None else
+                     drag.group == self.group and self._manual_target(drag.group) is not None)
+        if drag.session != self.view.session or not available:
             self.drag = None
             return
         pos = event.position()
@@ -337,13 +388,17 @@ class Viewport(W.QLabel):
                                self.renderer.scene, drag.perturb)
             if drag.rotating:
                 self.targetRotated.emit(drag.session, drag.group, drag.perturb.refquat.copy())
-            else:
-                self.targetMoved.emit(drag.session, drag.group, drag.perturb.refpos.copy())
+                return
+            xyz = drag.perturb.refpos.copy()
         else:
             shift = (self._point_at_depth(pos, drag.anchor)
                      - self._point_at_depth(drag.pixel, drag.anchor))
             shift *= [axis in drag.mode for axis in "XYZ"]
-            self.targetMoved.emit(drag.session, drag.group, drag.anchor + shift)
+            xyz = drag.anchor + shift
+        if drag.group is None:
+            self.visionBallMoved.emit(drag.session, xyz)
+        else:
+            self.targetMoved.emit(drag.session, drag.group, xyz)
 
     def mouseMoveEvent(self, event):
         pos = event.position()

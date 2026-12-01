@@ -816,12 +816,13 @@ class TestPlatform(unittest.TestCase):
 
         rig = SimpleNamespace(width=640, height=480, baseline=.12, intrinsics=np.eye(3),
                               camera=np.eye(4), arms={key: np.eye(4) for key in ("left", "right")})
-        tracker = LocalizationService(rig, {"tracking": {"selection_iou_min": .3}})
+        tracker = LocalizationService(rig, {"tracking": {"selection_iou_min": .3,
+                                                          "sphere": {"class_ids": [32, 49], "radius_m": .13}}})
         tracker.images = (object(), object())
         tracker.frame_id, tracker.capture_ns = 9, 900
         tracker.rows = ([], [])
         rows = tuple([{"bbox_xyxy_px": [20, 30, 40, 50], "center_px": [30, 40],
-                       "track_id": key, "class_id": 49}] for key in (4, 5))
+                       "track_id": key, "class_id": cls}] for key, cls in ((4, 32), (5, 49)))
         tracker.selection_frames.append((8, 800, rows))
         point = np.array([.1, .2, 1.])
         tracker.measure = lambda observations, radius: (point, 20., 0., [])
@@ -829,8 +830,54 @@ class TestPlatform(unittest.TestCase):
         self.assertEqual(tracker.select_target(roi, roi, 8)["reason"], "STALE_FRAME")
         self.assertEqual(tracker.select_target(roi, roi, 7, allow_cached=True)["reason"], "STALE_FRAME")
         self.assertEqual(tracker.select_target(roi, roi, 8, allow_cached=True)["state"], "TRACKING")
-        self.assertEqual(tracker.binding, ((4, 49), (5, 49)))
+        self.assertEqual(tracker.binding, ((4, 32), (5, 49)))
+        self.assertEqual(tracker.sphere_radius(), .13)
         self.assertEqual(tracker.last_position[1], 800)
+
+    def test_shared_stereo_snapshot_and_same_frame_evaluation(self):
+        import csv
+        from unittest.mock import Mock
+        from control_arm.backend.tracker.evaluation import evaluate, write_metrics
+        from control_arm.backend.tracker.simulation import Rig
+
+        runtime = Runtime("dual", self.archive)
+        self.addCleanup(runtime.close)
+        initial = runtime.snapshot()
+        model = initial.scene.model
+        marker = initial.scene.stereo_mocap
+        self.assertIsNotNone(marker)
+        geom_id = model.geom("stereo_ball").id
+        self.assertEqual(model.geom_contype[geom_id], 0)
+        self.assertEqual(model.geom_conaffinity[geom_id], 0)
+        self.assertGreater(model.geom_rgba[geom_id, 1], .8)
+        for side in ("left", "right"):
+            np.testing.assert_allclose(runtime.data.camera(side).xpos,
+                                       runtime.data.geom(f"stereo_{side}_lens").xpos)
+        goal = np.array([1.41, .025, .54])
+        runtime.edit_vision_ball("old session", goal)
+        np.testing.assert_array_equal(runtime.snapshot().mocap[marker], initial.mocap[marker])
+        runtime.edit_vision_ball(runtime.session, goal)
+        capture = runtime.snapshot()
+        with patch("control_arm.backend.tracker.simulation.mj.Renderer", return_value=Mock()):
+            rig = Rig(1280, 720, model=model)
+        self.addCleanup(rig.close)
+        self.assertIs(rig.model, model)
+        self.assertIsNot(rig.data, runtime.data)
+        rig.update_snapshot(capture)
+        runtime.edit_vision_ball(runtime.session, [1.6, .1, .55])
+        estimate = goal + [.003, -.004, 0.]
+        camera_estimate = rig.camera[:3, :3].T @ (estimate-rig.camera[:3, 3])
+        packet = dict(session_id="capture", frame_id=1, state="VALID", valid=True,
+                      position_world_m=estimate.tolist(), position_camera_m=camera_estimate.tolist())
+        result = evaluate(rig, packet)
+        self.assertAlmostEqual(result["norm_world_m"], .005)
+        self.assertEqual(result["truth_x_world_m"], goal[0])
+        self.assertEqual(result["estimate_x_world_m"], estimate[0])
+        write_metrics(self.root, [result])
+        with (self.root/"errors.csv").open(newline="", encoding="utf-8") as stream:
+            row = next(csv.DictReader(stream))
+        self.assertAlmostEqual(float(row["norm_world_m"]), .005)
+        self.assertEqual(float(row["truth_x_world_m"]), goal[0])
 
 
 if __name__ == "__main__":

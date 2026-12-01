@@ -10,7 +10,7 @@
 | --- | --- |
 | **1 双臂 PSO 点位** | 在下表选择连接方式。仿真使用 `arm4_final_gripper` 双臂。 |
 | **2 PPO / SAC 策略** | 选择 PPO 或 SAC 后打开 `arm4` 单臂空间页。等待权重加载提示，编辑目的点后按「开始跟踪」。仿真不打开串口。 |
-| **3 双目识别** | 打开双臂场景的视觉页和左右 RGB。拖拽框选同一个球后，显示估计的世界 XYZ 或失效原因。 |
+| **3 双目识别** | 打开内置双臂仿真。左侧三维视口显示双目相机和黄色感知球，右侧上下排列左目和右目 RGB。两幅图框选同一个球后显示世界真值、解算 XYZ 和两者的差值范数。 |
 | **4 实机逐关节控制与标定** | 打开硬件管理。先选择和连接对应臂的 COM，再进入标定或关节控制。 |
 | **5 独立强化学习训练** | 打开 PPO/SAC 训练工具，选择模型、设备、步数和检查点输出位置。 |
 | **6 控制平台总览** | 打开纯仿真。上次保存的场景和 TCP 可恢复，启动时所有任务为待机。 |
@@ -21,7 +21,7 @@
 | **2 只读联通** | 输入板卡 COM，回车查找唯一匹配的 USB 设备。查询七轴状态并 Ping。终端输出角度、速度、力矩、温度及应答。收到状态后释放串口并进入仿真，打开或查询失败时显示原因。 |
 | **3 实机控制** | 硬件页有可刷新的 COM 下拉框和单独的设备及标定选择器。确认板卡身份、标定和使能后，在空间页点「开始跟踪」才提交位置参考。 |
 
-控制板只有一台时，在「模型」加载与实体臂对应的单臂场景。使用双实体臂时，分别选择左、右两臂和各自 COM。双臂规划需要两侧姿态都新鲜，以便筛查两臂之间的碰撞。[control_arm/pages.py:252](control_arm/pages.py#L252) · [control_arm/runtime.py:772](control_arm/runtime.py#L772)
+控制板只有一台时，在「模型」加载与实体臂对应的单臂场景。使用双实体臂时，分别选择左、右两臂和各自 COM。双臂规划需要两侧姿态都新鲜，以便筛查两臂之间的碰撞。[control_arm/pages.py:252](control_arm/pages.py#L252) · [control_arm/runtime.py:781](control_arm/runtime.py#L781)
 
 ## 平台操作
 
@@ -32,18 +32,19 @@
 | 空间 | 选择 TCP、算法、来源和表达参考系。点一次「开始跟踪」后，PSO 随目标变化在线更新轨迹。停止后仍可编辑目标。PSO 显示逆解时间、迭代、残差及轨迹状态。PPO/SAC 使用与位置或位姿目标匹配的策略。 |
 | 标定 | 使用独立三维预览对齐各轴，采两点核验方向和倍率，并输入或采集实测上下限。完整标定和软件零位更新都只保存档案。 |
 | 监测 | 选择单轴指标或比较多个轴的实际角。曲线、RMSE 和 CSV/JSON 共用同一状态源。实机加速度使用速度差分。 |
-| 视觉 | 启动双目、左右框选、暂停、清除或关闭。定位成功显示世界 XYZ，可导出近期误差 CSV 和汇总 JSON。 |
+| 视觉 | 拖动三维场景里的黄色感知球，在上下画面框选，查看同帧世界坐标对比。可暂停、清除目标、关闭相机或导出误差。 |
 | 模型 | 加载单臂、T 型双臂、已导入模型或已保存的组件树。查看兼容性、关节和采样坐标，编辑控制组、组件安装和固定 TCP，保存版本包和工作空间。 |
 | 算法 | 查看当前控制权、TCP，进入 PSO/PPO/SAC 配置或打开训练工具。 |
 | 硬件 | 刷新串口、读设备身份和原始电机角，选择设备及标定档案，确认本次零位，单轴/整臂使能或失能。单轴电机存零单独操作。 |
 
 ### PSO 目标球与双目框选
 
-1. 在「空间」页选 PSO，再选「手动 XYZ」或「仿真小球（真值）」。默认「视图」模式，双击球选中对应机械臂，Ctrl＋右键在竖直平面拖动，另按 Shift 改在水平面拖动。勾选「使用姿态目标」后用 Ctrl＋左键旋转。切到 `XY/XZ/YZ/X/Y/Z` 时用 Ctrl＋左键沿指定平面或轴平移，Ctrl＋右键横拖绕所选轴或平面的法向旋转。初始球位于 TCP，先拖球或改 XYZ，再点「开始跟踪」。跟踪期间可继续编辑，实机从 XYZ 栏输入目标。[control_arm/pages.py:113](control_arm/pages.py#L113) · [control_arm/viewport.py:215](control_arm/viewport.py#L215)
-2. 点「开始跟踪」后，按住鼠标连续拖球即可跟随。后台求新解时，机械臂沿上一条已验证轨迹运行，新轨迹通过检查后从当前参考状态接续。状态区会显示当前残差和位置门限。替换轨迹被拒绝时，沿已验证轨迹继续并重试；首次规划被拒绝时，检查状态提示后重新开始。超过几何外半径时，PSO 可向边界运动，稳定后显示「已稳定跟踪超范围目标」及实际误差。[control_arm/runtime.py:843](control_arm/runtime.py#L843)
-3. 在「视觉」页启动仿真双目，等左右画面出现黄色检测框。按住鼠标左键拖框圈住任一画面的目标并松开，再在另一画面框选同一物体。第一次按下冻结显示的图像对，匹配成功后自动恢复并显示 XYZ。匹配失败可按原因调整选框，点「清除目标」恢复取帧再重选。需要用定位驱动 PSO 时，在空间页选「仿真双目（估计）」并点「开始跟踪」。[control_arm/pages.py:927](control_arm/pages.py#L927) · [control_arm/backend/tracker/service.py:102](control_arm/backend/tracker/service.py#L102)
+1. 在「空间」页选 PSO，再选「手动 XYZ」或「仿真小球（真值）」。默认「视图」模式，双击球选中对应机械臂，Ctrl＋右键在竖直平面拖动，另按 Shift 改在水平面拖动。勾选「使用姿态目标」后用 Ctrl＋左键旋转。切到 `XY/XZ/YZ/X/Y/Z` 时用 Ctrl＋左键沿指定平面或轴平移，Ctrl＋右键横拖绕所选轴或平面的法向旋转。初始球位于 TCP，先拖球或改 XYZ，再点「开始跟踪」。跟踪期间可继续编辑，实机从 XYZ 栏输入目标。[control_arm/pages.py:113](control_arm/pages.py#L113) · [control_arm/viewport.py:262](control_arm/viewport.py#L262)
+2. 点「开始跟踪」后，按住鼠标连续拖球即可跟随。后台求新解时，机械臂沿上一条已验证轨迹运行，新轨迹通过检查后从当前参考状态接续。状态区会显示当前残差和位置门限。替换轨迹被拒绝时，沿已验证轨迹继续并重试；首次规划被拒绝时，检查状态提示后重新开始。超过几何外半径时，PSO 可向边界运动，稳定后显示「已稳定跟踪超范围目标」及实际误差。[control_arm/runtime.py:852](control_arm/runtime.py#L852)
+3. 在「视觉」页启动仿真双目。在左侧三维视口直接对黄色感知球按住 Ctrl＋右键拖动，加 Shift 改为水平移动。右侧上图是左目、下图是右目，两幅画面等宽并保持比例，可上下滚动查看。等出现检测框，按住鼠标左键分别在两幅图圈住同一个球。第一次按下会冻结图片及其采集帧数据，匹配成功后恢复取帧。误选可点「清除目标」后重新框选。需要把定位结果用于控制时，在空间页选择「仿真双目（估计）」并点「开始跟踪」。[control_arm/pages.py:948](control_arm/pages.py#L948) · [control_arm/viewport.py:262](control_arm/viewport.py#L262)
+4. 视觉页显示同一采集帧的仿真真值和解算 XYZ，单位为 m。「差值 XYZ」取解算减真值，差值范数为三轴差的欧氏范数，显示单位为 mm。失效帧保留采集真值，解算和差值显示「—」。导出的 `errors.csv` 保留逐帧两组世界坐标、误差和状态，`metrics.json` 汇总有效帧误差。[control_arm/backend/tracker/evaluation.py:10](control_arm/backend/tracker/evaluation.py#L10)
 
-视口左键旋转视角、右键平移视角、滚轮缩放。选「视图」时使用 MuJoCo 原生透视拖动。指定世界轴或平面时，系统先按球的深度将鼠标位移换成空间位移，再保留选定方向的分量；该模式下旋转灵敏度为 0.5°/像素。旋转保持世界位置，RPY 随表达参考系刷新。顶部「停止所有运动」和 Esc 撤销控制权与待发参考。默认双臂各有七个臂关节和一条仿真夹爪轴，实机夹爪轴显示为虚拟。[control_arm/app.py:167](control_arm/app.py#L167) · [control_arm/viewport.py:319](control_arm/viewport.py#L319) · [control_arm/runtime.py:713](control_arm/runtime.py#L713)
+视口左键旋转视角、右键平移视角、滚轮缩放。选「视图」时使用 MuJoCo 原生透视拖动。指定世界轴或平面时，系统先按球的深度将鼠标位移换成空间位移，再保留选定方向的分量；该模式下旋转灵敏度为 0.5°/像素。旋转保持世界位置，RPY 随表达参考系刷新。顶部「停止所有运动」和 Esc 撤销控制权与待发参考。默认双臂各有七个臂关节和一条仿真夹爪轴，实机夹爪轴显示为虚拟。[control_arm/app.py:167](control_arm/app.py#L167) · [control_arm/viewport.py:368](control_arm/viewport.py#L368) · [control_arm/runtime.py:713](control_arm/runtime.py#L713)
 
 ### 实机连接、标定与存零
 
@@ -65,43 +66,43 @@
 
 1. 打开「模型 → 组件树装配」。可按「读取当前场景树」从已加载或预览的组件树开始。新草案默认含一个 `left` 机械臂组件。按「添加」输入唯一组件 ID，配置类型、模型版本和父组件，再按「刷新接口候选」。可用内置 `torso`、三种 arm4 变体以及已导入的单个模型版本。保留内置双臂入口和「双臂装配预设」单独使用。[control_arm/assembly_editor.py:17](control_arm/assembly_editor.py#L17) · [control_arm/pages.py:585](control_arm/pages.py#L585)
 2. 选择父、子接口并设置相对位姿。接口写法为 `origin`、`body:名称` 或 `site:名称`，`world` 的接口固定为 `origin`。子接口绑定本组件的刚性基体，父接口可在运动连杆上。XYZ 使用 m，界面范围 ±20 m。RPY 使用固定轴 XYZ 顺序和 °，界面范围 ±360°，保存为 `wxyz` 单位四元数。新增组件默认使用 `arm4_final_gripper`、`body:base_link`、XYZ `(0, 0.75, 0.60)` 和零 RPY，调整后点击「应用组件」。可用如 `{joint2: -1.57}` 设置本组件的受控旋转关节初始角（rad），角度须在对应模型限位内。组件 TCP 可留空或选择所属臂运动链上的 `body:`／`site:`。[control_arm/assembly.py:37](control_arm/assembly.py#L37) · [control_arm/assembly.py:169](control_arm/assembly.py#L169)
-3. 点击「检查并预览」。成功后视口显示候选场景，橙点标在所选组件的子安装接口。Ctrl＋左键沿所选世界轴或平面移动，Ctrl＋右键左右拖动绕轴或平面法向旋转，松开后回填相对 XYZ/RPY 并重编译草案。可勾选「显示参与规划筛查的几何体」。非法树、缺失接口、无法读取的资源、编译失败或未许可的初始穿透会在窗口底部报告。可在「允许接触」逐行填两个完整的 `组件ID/几何体名`，仅用于同一刚性父子接口。[control_arm/assembly_editor.py:214](control_arm/assembly_editor.py#L214) · [control_arm/model.py:615](control_arm/model.py#L615) · [control_arm/viewport.py:241](control_arm/viewport.py#L241)
+3. 点击「检查并预览」。成功后视口显示候选场景，橙点标在所选组件的子安装接口。Ctrl＋左键沿所选世界轴或平面移动，Ctrl＋右键左右拖动绕轴或平面法向旋转，松开后回填相对 XYZ/RPY 并重编译草案。可勾选「显示参与规划筛查的几何体」。非法树、缺失接口、无法读取的资源、编译失败或未许可的初始穿透会在窗口底部报告。可在「允许接触」逐行填两个完整的 `组件ID/几何体名`，仅用于同一刚性父子接口。[control_arm/assembly_editor.py:214](control_arm/assembly_editor.py#L214) · [control_arm/model.py:620](control_arm/model.py#L620) · [control_arm/viewport.py:340](control_arm/viewport.py#L340)
 4. 点击「另存场景」输入场景 ID。版本保存于 `local/scenes/<ID>/<版本>/manifest.yaml`，带模型版本和资源校验值。选中新版本后点击「加载场景」才应用。候选和正式场景分别使用独立数据。组件树在纯仿真中运行，安装关系在加载后固定。每只臂有独立控制权，同一场景由一个物理循环推进。删除父组件前先移除或改挂下级。实体设备映射使用相应的内置场景。[control_arm/model.py:289](control_arm/model.py#L289) · [control_arm/runtime.py:181](control_arm/runtime.py#L181)
 
 ### 自定义控制组
 
 在「模型 → 关节与控制组配置」选中一行可在视口高亮对应关节。用「自动识别」恢复原始模型分组和轴序。为可控旋转轴输入组名，同名轴归为同组，用「上移」「下移」调整组内顺序。每轴最多属于一个组，至少保留一个非空组。组名为 1–81 个字符，以字母或数字开头，可使用点、下划线及短横线，`world` 保留。清空组名使该轴退出手动控制，物理链和初始位置伺服保留。清除「参与 PSO」使该轴只接受本组关节控制。球关节、自由关节、平移轴和缺少独立位置驱动的轴可查看。[control_arm/joint_editor.py:7](control_arm/joint_editor.py#L7) · [control_arm/model.py:91](control_arm/model.py#L91)
 
-停止运动后点「检查并预览配置」。在底栏看到检查结果后，可「另存关节配置」，再从模型下拉框选择版本并显式加载。版本存放于 `local/models/<ID>/<版本>/manifest.yaml`，可按需要叠加固定 TCP 版本。运行时从顶部选择组，关节和空间页按该组配置显示。自定义组应用于仿真关节控制和 PSO，PPO/SAC 仍使用对应的内置单臂训练契约。[control_arm/model.py:331](control_arm/model.py#L331) · [control_arm/runtime.py:1139](control_arm/runtime.py#L1139)
+停止运动后点「检查并预览配置」。在底栏看到检查结果后，可「另存关节配置」，再从模型下拉框选择版本并显式加载。版本存放于 `local/models/<ID>/<版本>/manifest.yaml`，可按需要叠加固定 TCP 版本。运行时从顶部选择组，关节和空间页按该组配置显示。自定义组应用于仿真关节控制和 PSO，PPO/SAC 仍使用对应的内置单臂训练契约。[control_arm/model.py:331](control_arm/model.py#L331) · [control_arm/runtime.py:1148](control_arm/runtime.py#L1148)
 
 ### 固定 TCP 与参考系
 
 1. 在「模型」加载或预览一个模型。停止运动后，在「固定 TCP 草案」选择控制组和本组刚体／站点锚点。输入 TCP ID、相对锚点的 XYZ（m）与固定轴 XYZ 顺序 RPY（°）。偏移默认均为 0，界面范围为 ±20 m 和 ±360°。同组同 ID 的定义在新版中更新，左右臂可使用相同 ID。[control_arm/pages.py:585](control_arm/pages.py#L585)
-2. 点击「预览 TCP」，视口显示橙点和三轴。选择视口顶部的轴或平面，在橙点处 Ctrl＋左键拖动位置，Ctrl＋右键横向拖动可绕所选世界轴旋转，选择平面时绕其法向旋转。松开鼠标后，变化转换为锚点坐标并回填 XYZ/RPY。草案预览使用独立模型和数据区。[control_arm/viewport.py:241](control_arm/viewport.py#L241)
-3. 如需自动选用，勾选「设为本组默认 TCP」，再点「另存模型版本」并填写模型 ID。保存后版本出现在模型下拉框，需显式点击「加载场景」才切换会话。已有版本及其原始模型不变。空间页可以切换本组已配置 TCP，切换结束当前任务并保留世界目标。新 TCP 版本在仿真中验证几何和 PSO。实机使用当前实体工具与七轴反馈已确认的模型和 TCP。[control_arm/model.py:325](control_arm/model.py#L325) · [control_arm/runtime.py:742](control_arm/runtime.py#L742)
+2. 点击「预览 TCP」，视口显示橙点和三轴。选择视口顶部的轴或平面，在橙点处 Ctrl＋左键拖动位置，Ctrl＋右键横向拖动可绕所选世界轴旋转，选择平面时绕其法向旋转。松开鼠标后，变化转换为锚点坐标并回填 XYZ/RPY。草案预览使用独立模型和数据区。[control_arm/viewport.py:340](control_arm/viewport.py#L340)
+3. 如需自动选用，勾选「设为本组默认 TCP」，再点「另存模型版本」并填写模型 ID。保存后版本出现在模型下拉框，需显式点击「加载场景」才切换会话。已有版本及其原始模型不变。空间页可以切换本组已配置 TCP，切换结束当前任务并保留世界目标。新 TCP 版本在仿真中验证几何和 PSO。实机使用当前实体工具与七轴反馈已确认的模型和 TCP。[control_arm/model.py:325](control_arm/model.py#L325) · [control_arm/runtime.py:751](control_arm/runtime.py#L751)
 
-「模型」的「运行坐标关系」显示同一采样内两个部件的相对 XYZ、`wxyz` 四元数和局部 +Z 方向。选择「取当前时刻」可把运行采样的单调时钟秒数填入输入框，再点「查历史」。也可粘贴同一会话的监测 `t_s`。缓存保留最新 512 个有效坐标样本，名义 50 Hz 下约 10.24 s。查询容差为 1 µs，超出缓存、未取样和旧会话会显示错误。「实时」恢复连续更新。列表自动包含世界系、刚体、关节锚点、站点和相机光学系。实机缺少新鲜反馈时不生成新坐标样本。切换空间页的表达参考系保留物理目标。[control_arm/model.py:157](control_arm/model.py#L157) · [control_arm/runtime.py:1060](control_arm/runtime.py#L1060)
+「模型」的「运行坐标关系」显示同一采样内两个部件的相对 XYZ、`wxyz` 四元数和局部 +Z 方向。选择「取当前时刻」可把运行采样的单调时钟秒数填入输入框，再点「查历史」。也可粘贴同一会话的监测 `t_s`。缓存保留最新 512 个有效坐标样本，名义 50 Hz 下约 10.24 s。查询容差为 1 µs，超出缓存、未取样和旧会话会显示错误。「实时」恢复连续更新。列表自动包含世界系、刚体、关节锚点、站点和相机光学系。实机缺少新鲜反馈时不生成新坐标样本。切换空间页的表达参考系保留物理目标。[control_arm/model.py:157](control_arm/model.py#L157) · [control_arm/runtime.py:1069](control_arm/runtime.py#L1069)
 
 ### 兼容性与场景切换
 
-在「模型」选版本并点击「兼容性检查」。报告按文件、模型、设备和算法显示兼容、需核验、不兼容或缺失。除文件 SHA-256 外，报告把关节映射、运动学、动力学、TCP 分别与当前场景的语义签名比较，并列出功能状态。只加载仿真时，未绑定设备和无匹配策略仍可使用该模型支持的功能。点击「加载场景」后，程序校验资源、准备候选、撤销旧控制权并释放旧设备连接。前一会话缓冲中的曲线样本保存到 `local/recordings/<会话>.json` 后，重建新会话的界面与运行状态。失败时保留旧场景和停止状态。切换期间排队的运动事件作废，进入新会话后需显式启动任务。[control_arm/compatibility.py:57](control_arm/compatibility.py#L57) · [control_arm/runtime.py:181](control_arm/runtime.py#L181) · [control_arm/runtime.py:1176](control_arm/runtime.py#L1176)
+在「模型」选版本并点击「兼容性检查」。报告按文件、模型、设备和算法显示兼容、需核验、不兼容或缺失。除文件 SHA-256 外，报告把关节映射、运动学、动力学、TCP 分别与当前场景的语义签名比较，并列出功能状态。只加载仿真时，未绑定设备和无匹配策略仍可使用该模型支持的功能。点击「加载场景」后，程序校验资源、准备候选、撤销旧控制权并释放旧设备连接。前一会话缓冲中的曲线样本保存到 `local/recordings/<会话>.json` 后，重建新会话的界面与运行状态。失败时保留旧场景和停止状态。切换期间排队的运动事件作废，进入新会话后需显式启动任务。[control_arm/compatibility.py:57](control_arm/compatibility.py#L57) · [control_arm/runtime.py:181](control_arm/runtime.py#L181) · [control_arm/runtime.py:1185](control_arm/runtime.py#L1185)
 
 ## 数据流与实现
 
-公共链路由 `start.bat` 选择场景和页面，`__main__.py` 创建窗口，`app.py` 把页面事件提交给 `runtime.py` 的控制循环。每臂独立获取控制权。循环发布快照，由 `viewport.py` 绘制物理状态、`pages.py` 更新数值与反馈。下表文件相对于 `control-arm/`。[start.bat:18](start.bat#L18) · [control_arm/__main__.py:7](control_arm/__main__.py#L7) · [control_arm/app.py:84](control_arm/app.py#L84) · [control_arm/runtime.py:1163](control_arm/runtime.py#L1163)
+公共链路由 `start.bat` 选择场景和页面，`__main__.py` 创建窗口，`app.py` 把页面事件提交给 `runtime.py` 的控制循环。每臂独立获取控制权。循环发布快照，由 `viewport.py` 绘制物理状态、`pages.py` 更新数值与反馈。下表文件相对于 `control-arm/`。[start.bat:18](start.bat#L18) · [control_arm/__main__.py:7](control_arm/__main__.py#L7) · [control_arm/app.py:84](control_arm/app.py#L84) · [control_arm/runtime.py:1172](control_arm/runtime.py#L1172)
 
 | 功能 | 入口与输入 | 状态、处理、输出与反馈 |
 | --- | --- | --- |
 | 关节、归位、示教、回放 | [pages.py:49](control_arm/pages.py#L49) 关节输入和示教文件，`widgets.py` 关节行 | [runtime.py:554](control_arm/runtime.py#L554) 获取反馈与控制权，`trajectory.py` 生成受限五次参考，`model.py` 按场景筛查碰撞，仿真或 H7 反馈回到关节行。 |
-| PSO 点位和位姿 | [pages.py:113](control_arm/pages.py#L113) XYZ/RPY、来源、TCP， [viewport.py:215](control_arm/viewport.py#L215) 按透视拖球 → [app.py:251](control_arm/app.py#L251) 合并每臂目标 | [spatial.py:145](control_arm/spatial.py#L145) 封装目标和场景快照 → [dual_arm_control.py:105](control_arm/backend/dual_arm_control.py#L105) 暖启动与重试 → `trajectory_controller.py` 粒子更新和 FK → [spatial.py:191](control_arm/spatial.py#L191) 用最新目标复核 → [runtime.py:843](control_arm/runtime.py#L843) 应用径向误差门限 → [trajectory.py:63](control_arm/trajectory.py#L63) 检查限位和碰撞，从当前参考角、速度、加速度接续。 |
-| PPO/SAC 推理与训练 | [pages.py:113](control_arm/pages.py#L113) 目标与策略包， [training.py:199](control_arm/training.py#L199) 独立训练入口 | [policy.py:117](control_arm/policy.py#L117) 校验模型、TCP 与权重 → `ppo/ppo_agent.py` 或 `sac/sac_agent.py` 的 Actor → `rl_contract.py` 观测与有界动作 → [runtime.py:911](control_arm/runtime.py#L911) 仿真参考与反馈。训练使用 `backend/ppo/train.py` 或 `backend/sac/train.py`，对应 `arm_env.py` 提供环境，`training.py` 评估和导出。 |
-| 双目定位及评估 | [pages.py:927](control_arm/pages.py#L927) 左右 RGB 框选与导出 | `backend/tracker/scene.xml`、`default.yaml` 和 [simulation.py:17](control_arm/backend/tracker/simulation.py#L17) 提供双目图像 → [vision.py:31](control_arm/vision.py#L31) 图像队列与会话 → `service.py` 匹配 YOLO/ByteTrack 与选框，`triangulation.py` 输出世界坐标 → [runtime.py:734](control_arm/runtime.py#L734) 验会话并发布带采集时间的空间目标，`evaluation.py` 生成 CSV/JSON。 |
-| 仿真、场景与固定视口 | [app.py:84](control_arm/app.py#L84) 场景、模式和控制组 | [model.py:337](control_arm/model.py#L337) 装载模型、关节和参考系，`backend/dual_arm_model.py` 组装 `upper_body.xml` 和 `models/arm4/arm4_final_gripper.xml` → [runtime.py:981](control_arm/runtime.py#L981) 积分并读回 qpos/qvel → `viewport.py` 渲染、`pages.py` 显示。 |
+| PSO 点位和位姿 | [pages.py:113](control_arm/pages.py#L113) XYZ/RPY、来源、TCP， [viewport.py:262](control_arm/viewport.py#L262) 按透视拖球 → [app.py:253](control_arm/app.py#L253) 合并每臂目标 | [spatial.py:145](control_arm/spatial.py#L145) 封装目标和场景快照 → [dual_arm_control.py:105](control_arm/backend/dual_arm_control.py#L105) 暖启动与重试 → `trajectory_controller.py` 粒子更新和 FK → [spatial.py:191](control_arm/spatial.py#L191) 用最新目标复核 → [runtime.py:852](control_arm/runtime.py#L852) 应用径向误差门限 → [trajectory.py:63](control_arm/trajectory.py#L63) 检查限位和碰撞，从当前参考角、速度、加速度接续。 |
+| PPO/SAC 推理与训练 | [pages.py:113](control_arm/pages.py#L113) 目标与策略包， [training.py:199](control_arm/training.py#L199) 独立训练入口 | [policy.py:117](control_arm/policy.py#L117) 校验模型、TCP 与权重 → `ppo/ppo_agent.py` 或 `sac/sac_agent.py` 的 Actor → `rl_contract.py` 观测与有界动作 → [runtime.py:920](control_arm/runtime.py#L920) 仿真参考与反馈。训练使用 `backend/ppo/train.py` 或 `backend/sac/train.py`，对应 `arm_env.py` 提供环境，`training.py` 评估和导出。 |
+| 双目定位及评估 | [viewport.py:262](control_arm/viewport.py#L262) 拖黄色球 → [runtime.py:742](control_arm/runtime.py#L742) 修改场景位置，[pages.py:948](control_arm/pages.py#L948) 框选与导出 | [model.py:338](control_arm/model.py#L338) 加载 `upper_body.xml` 的相机外参和 `tracker/scene.xml` 的球 → [simulation.py:41](control_arm/backend/tracker/simulation.py#L41) 在主场景副数据区渲染 → [vision.py:35](control_arm/vision.py#L35) 同帧采集 → `service.py` 匹配 YOLO/ByteTrack 与选框，`triangulation.py` 解算 → [evaluation.py:10](control_arm/backend/tracker/evaluation.py#L10) 对比真值、误差和导出，[runtime.py:734](control_arm/runtime.py#L734) 发布有效世界估计。 |
+| 仿真、场景与固定视口 | [app.py:84](control_arm/app.py#L84) 场景、模式和控制组 | [model.py:338](control_arm/model.py#L338) 装载模型、关节和参考系，`backend/dual_arm_model.py` 组装 `upper_body.xml` 和 `models/arm4/arm4_final_gripper.xml` → [runtime.py:990](control_arm/runtime.py#L990) 积分并读回 qpos/qvel → `viewport.py` 渲染、`pages.py` 显示。 |
 | COM、标定及存零 | [pages.py:271](control_arm/pages.py#L271) COM、设备、使能， [pages.py:388](control_arm/pages.py#L388) 轴映射、限位和零位 | `runtime.py` 核验运行状态，`records.py` 存档 → [hardware.py:61](control_arm/hardware.py#L61) 坐标换算与有效限位 → `backend/dm_motor_serial/__init__.py` USART → [firmware/main.c:524](firmware/main.c#L524) 命令检查与 CAN 执行。反馈回主机经新鲜度检查，再更新角度、连接状态和 FK。 |
 | 模型导入、组装、分组和 TCP | [pages.py:604](control_arm/pages.py#L604) 模型页，`assembly_editor.py` 装配编辑，`joint_editor.py` 控制组 | `assembly.py` 编译组件树，`model.py` 管理 MJCF/URDF、控制组与 TCP 版本，`compatibility.py` 检查兼容性，`records.py` 写档。预览由 `viewport.py` 绘制，显式加载由 `runtime.py` 事务切换。 |
-| 总览、监测、档案与导出 | [app.py:52](control_arm/app.py#L52) 总览和状态， [pages.py:532](control_arm/pages.py#L532) 曲线和导出 | [runtime.py:1029](control_arm/runtime.py#L1029) 生成快照与遥测，`widgets.py` 缓存显示数据，`records.py` 按会话保存档案与 CSV/JSON。 |
+| 总览、监测、档案与导出 | [app.py:52](control_arm/app.py#L52) 总览和状态， [pages.py:532](control_arm/pages.py#L532) 曲线和导出 | [runtime.py:1038](control_arm/runtime.py#L1038) 生成快照与遥测，`widgets.py` 缓存显示数据，`records.py` 按会话保存档案与 CSV/JSON。 |
 
-场景、模式、控制源、标定或 TCP 切换会撤销旧任务。串口发送器核对反馈年龄、身份、轴状态和指令有效期。实机超限时保留真实角度并提示，反馈丢失时保留上一有效姿态并停止发布新参考。软件停止使用板端保持，机械制动距离及掉线表现以实机测量为准。[control_arm/runtime.py:981](control_arm/runtime.py#L981) · [control_arm/hardware.py:159](control_arm/hardware.py#L159)
+场景、模式、控制源、标定或 TCP 切换会撤销旧任务。串口发送器核对反馈年龄、身份、轴状态和指令有效期。实机超限时保留真实角度并提示，反馈丢失时保留上一有效姿态并停止发布新参考。软件停止使用板端保持，机械制动距离及掉线表现以实机测量为准。[control_arm/runtime.py:990](control_arm/runtime.py#L990) · [control_arm/hardware.py:159](control_arm/hardware.py#L159)
 
 | 参数 | 默认或有效范围 | 调整作用 |
 | --- | --- | --- |
@@ -110,16 +111,16 @@
 | 规划时长 | 0.12–30 s | 五次多项式在区间内搜索共同时间并检查解析极值。过严或差距过大时可能拒绝规划。 |
 | 碰撞筛查 | 2 mm 几何距离、轨迹采样间隔上界约 0.025 rad | 使用凸近似几何筛查。小于该步幅的瞬时接触仍有可能，现场须验证。 |
 | PSO 粒子 / 迭代 | 24 / 16，可调 8–80 / 4–80 | 空间页待机时按当前控制组应用，本次会话有效。增大会扩大搜索预算，异步任务有 0.30 s 协作取消预算。[control_arm/runtime.py:751](control_arm/runtime.py#L751) · [control_arm/spatial.py:28](control_arm/spatial.py#L28) |
-| PSO 在线更新 | 派发间隔 0.12 s。变更中的同一目标允许复核的变化量为 30 mm、10°，请求年龄最多 0.32 s | 参数在 `spatial.py`，单位为秒、米和弧度，须为正值。间隔增大降低后台负载。旧请求复核最新目标时，位置及姿态残差仍须满足对应接受门限。大幅跳变或目标切换取消旧求解并派发最新目标。[control_arm/spatial.py:27](control_arm/spatial.py#L27) · [control_arm/runtime.py:843](control_arm/runtime.py#L843) |
+| PSO 在线更新 | 派发间隔 0.12 s。变更中的同一目标允许复核的变化量为 30 mm、10°，请求年龄最多 0.32 s | 参数在 `spatial.py`，单位为秒、米和弧度，须为正值。间隔增大降低后台负载。旧请求复核最新目标时，位置及姿态残差仍须满足对应接受门限。大幅跳变或目标切换取消旧求解并派发最新目标。[control_arm/spatial.py:27](control_arm/spatial.py#L27) · [control_arm/runtime.py:852](control_arm/runtime.py#L852) |
 | PSO 暖启动 / 搜索 | 4 步阻尼雅可比，单步上限 0.20 rad，局部扰动标准差 0.065 rad，每第 10 次重试有 50% 全局粒子 | 来自 `ttt` 双臂跟踪器，使用所选轴和有效限位。任务目标移动超过 10 mm 时重置搜索步长与重试计数。[control_arm/backend/dual_arm_control.py:33](control_arm/backend/dual_arm_control.py#L33) |
-| PSO 停止搜索 / 接受 / 到达 | 2 mm / 8 mm / 10 mm，位姿接受与到达均为 5° | 接受和到达的位置门限加上 `max(点到根部距离 − 根部到 TCP 几何外半径, 0)`。到达还需关节速度不超过 0.07 rad/s 且连续驻留 0.25 s。场景碰撞、轴限位、反馈及姿态门限继续生效。[control_arm/backend/dual_arm_control.py:38](control_arm/backend/dual_arm_control.py#L38) · [control_arm/spatial.py:46](control_arm/spatial.py#L46) · [control_arm/runtime.py:936](control_arm/runtime.py#L936) |
+| PSO 停止搜索 / 接受 / 到达 | 2 mm / 8 mm / 10 mm，位姿接受与到达均为 5° | 接受和到达的位置门限加上 `max(点到根部距离 − 根部到 TCP 几何外半径, 0)`。到达还需关节速度不超过 0.07 rad/s 且连续驻留 0.25 s。场景碰撞、轴限位、反馈及姿态门限继续生效。[control_arm/backend/dual_arm_control.py:38](control_arm/backend/dual_arm_control.py#L38) · [control_arm/spatial.py:46](control_arm/spatial.py#L46) · [control_arm/runtime.py:945](control_arm/runtime.py#L945) |
 | PSO 可达外半径 | 启动时按当前铰链链和所选 TCP 计算，内置双臂夹爪尖端约 0.6261 m | 根部取首关节轴靠近第二关节轴的位置。链几何拟合 `REACH_FIT_STEPS=8`（正整数）、`REACH_FIT_EPS=1 µm`（正值）用于减小外半径上界。链不满足几何推导条件时用基础门限。[control_arm/spatial.py:31](control_arm/spatial.py#L31) |
 | 历史坐标 `FRAME_HISTORY_SAMPLES` / `FRAME_TIME_TOLERANCE_S` | 512 个样本 / 1 µs | 缓存建议 256–1024 个有效样本。增大可查询的时间跨度并增加内存。1 µs 用于容纳时刻文本舍入。 [control_arm/model.py:29](control_arm/model.py#L29) |
 | H7 新鲜度与租约 | 主机总年龄 200 ms，轴 CAN 年龄最多 150 ms，组内差 80 ms，板端租约 300 ms | 宿主链路故障时停止继续提交旧位置，阈值以实际端到端测量为准。 |
 | 方向、倍率、电机限位、制动余量 | ±1、正实数、在 ±12.5 rad 的等效电机角内、余量必须大于 0° | 电机限位按方向和倍率换算为模型范围。每轴需有可用交集且包含用户零位，余量按设备实测填写。 |
-| 双目发布年龄 / 球体半径 | 350 ms / 0.13 m | 时间门限决定超时拒绝。球半径用于类别 49 的框中心偏差修正。 |
-| 双目框选缓存 `SELECTION_CACHE_SIZE` | 8 帧 | 保留活动视觉会话最近的检测框和采集时间。缓存处理显示与推理之间的帧差，定位发布仍受 350 ms 年龄限制。 [control_arm/backend/tracker/service.py:28](control_arm/backend/tracker/service.py#L28) |
+| 双目相机和感知球 | 1280×720，基线 0.12 m，球半径 0.13 m，初始球心 `(1.58, -0.09, 0.61) m` | 相机位置来自机身 MJCF。球半径须与几何模型和球心修正一致，黄色球的分类配置为 32 和 49。分辨率由配置决定并须在渲染缓冲范围内。[control_arm/backend/upper_body.xml:27](control_arm/backend/upper_body.xml#L27) · [control_arm/backend/tracker/scene.xml:4](control_arm/backend/tracker/scene.xml#L4) · [control_arm/backend/tracker/default.yaml:2](control_arm/backend/tracker/default.yaml#L2) |
+| 双目发布年龄 / 框选缓存 `SELECTION_CACHE_SIZE` | 350 ms / 8 帧 | 年龄门限为正值，决定过期坐标何时失效。缓存保留活动视觉会话的显示帧检测框，用于两侧配对。[control_arm/backend/tracker/default.yaml:25](control_arm/backend/tracker/default.yaml#L25) · [control_arm/backend/tracker/service.py:29](control_arm/backend/tracker/service.py#L29) |
 
 参数及路径见 [control_arm/runtime.py:29](control_arm/runtime.py#L29) · [control_arm/spatial.py:22](control_arm/spatial.py#L22) · [control_arm/trajectory.py:12](control_arm/trajectory.py#L12) · [control_arm/backend/tracker/default.yaml:25](control_arm/backend/tracker/default.yaml#L25) · [根工程算法专章](../README.md#机器人动力学运动学与控制算法)。
 
-在本目录用 t88 运行 `python -m unittest discover -s tests -v`。Qt 用例确认鼠标按住并连续拖动时 TCP 已运动，另覆盖双击选臂、视图旋转、近平视角拖动和双目配对。PSO 用例验证换轨迹时参考角、速度与加速度连续，大幅跳变和停止后丢弃旧请求，以及范围外跟踪和碰撞拒绝。串口用例通过模拟链路验证反馈与失效分支。[tests/test_operator_flows.py:49](tests/test_operator_flows.py#L49) · [tests/test_control_arm.py:597](tests/test_control_arm.py#L597) · [tests/test_hardware_interop.py:96](tests/test_hardware_interop.py#L96)
+在本目录用 t88 运行 `python -m unittest discover -s tests -v`。Qt 用例覆盖目标球连续跟随、双目上下排列、冻结配对及黄色球独立拖动。同帧评估用例核对共享场景坐标、误差范数和 CSV。PSO 用例覆盖接续连续性、范围外跟踪、碰撞拒绝和停止丢弃旧请求。串口用例通过模拟链路验证反馈与失效分支。[tests/test_operator_flows.py:156](tests/test_operator_flows.py#L156) · [tests/test_control_arm.py:837](tests/test_control_arm.py#L837) · [tests/test_hardware_interop.py:96](tests/test_hardware_interop.py#L96)

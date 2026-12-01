@@ -159,12 +159,21 @@ class TestOperatorFlows(unittest.TestCase):
         page.show()
         self.addCleanup(page.close)
         rgb = np.zeros((160, 240, 3), dtype=np.uint8)
-        view = SimpleNamespace(qpos=None, scene=SimpleNamespace(name="dual"))
-        stereo = SimpleNamespace(paused=False, view=VisionView(7, (rgb, rgb), ([], []),
-                                                              None, "等待框选"),
+        view = SimpleNamespace(session="stereo", preview_group=None)
+        packet = {"valid": True, "position_world_m": [1.01, -.02, .6]}
+        stereo = SimpleNamespace(session=view.session, paused=False,
+                                 view=VisionView(7, (rgb, rgb), ([], []), packet, "VALID",
+                                                 np.hypot(.01, .02), (1., 0., .6)),
                                  selection=None, close=lambda: None)
         page.stereo = stereo
         page.refresh(view, "left")
+        W.QApplication.processEvents()
+        self.assertEqual(page.left.x(), page.right.x())
+        self.assertGreater(page.right.y(), page.left.y() + page.left.height())
+        self.assertEqual(page.left.pixmap().width(), page.left.width())
+        self.assertEqual(page.truth.text(), "1.0000, 0.0000, 0.6000")
+        self.assertEqual(page.estimate.text(), "1.0100, -0.0200, 0.6000")
+        self.assertEqual(page.norm.text(), "22.4")
 
         def drag(image, button):
             T.QTest.mousePress(image, button, pos=C.QPoint(40, 40))
@@ -174,11 +183,13 @@ class TestOperatorFlows(unittest.TestCase):
         drag(page.left, C.Qt.MouseButton.RightButton)
         self.assertIsNone(page.frozen)
         drag(page.left, C.Qt.MouseButton.LeftButton)
-        stereo.view = VisionView(8, (rgb, rgb), ([], []), None, "等待框选")
+        stereo.view = VisionView(8, (rgb, rgb), ([], []), None, "等待框选",
+                                 truth_world_m=(2., 0., .6))
         page.refresh(view, "left")
         self.assertTrue(stereo.paused)
         self.assertIn("右目", page.message.text())
         self.assertEqual(page.frame, 7)
+        self.assertEqual(page.truth.text(), "1.0000, 0.0000, 0.6000")
         drag(page.right, C.Qt.MouseButton.LeftButton)
         self.assertEqual(stereo.selection[2], 7)
         stereo.view = VisionView(8, (rgb, rgb), ([], []), None, "NO_UNAMBIGUOUS_PAIR")
@@ -187,3 +198,32 @@ class TestOperatorFlows(unittest.TestCase):
         page.stop()
         self.assertIsNone(page.left.original)
         self.assertEqual(page.left.text(), "左目 RGB")
+        self.assertEqual(page.norm.text(), "—")
+
+    def test_drag_yellow_ball_in_3d_keeps_arm_targets_separate(self):
+        folder = self.enterContext(TemporaryDirectory())
+        window = Window("dual", page=PAGES[5], archive=Archive(Path(folder)), restore_workspace=False)
+        window.show()
+        self.addCleanup(window.close)
+        viewport = window.viewport
+        self.wait_until(lambda: viewport.renderer and not viewport.pixmap().isNull(),
+                        lambda: str(window.render_error))
+        before = window.worker.view
+        marker = before.scene.stereo_mocap
+        ball = before.mocap[marker]
+        start = pixel_at(viewport, ball)
+        self.assertTrue(viewport.rect().contains(start))
+        self.assertTrue(viewport.rect().contains(pixel_at(viewport, viewport.render_data.camera("left").xpos)))
+        self.assertGreater(viewport.render_data.geom("stereo_ball").xpos[0], 1.)
+        mouse, keys = C.Qt.MouseButton, C.Qt.KeyboardModifier
+        end = start + C.QPoint(16, -4)
+        modifiers = keys.ControlModifier | keys.ShiftModifier
+        T.QTest.mousePress(viewport, mouse.RightButton, modifiers, start)
+        move_drag(viewport, end, mouse.RightButton, modifiers)
+        T.QTest.mouseRelease(viewport, mouse.RightButton, modifiers, end)
+        self.wait_until(lambda: np.linalg.norm(window.worker.view.mocap[marker]-ball) > .003,
+                        lambda: str(window.worker.view.mocap[marker]))
+        after = window.worker.view
+        self.assertAlmostEqual(after.mocap[marker, 2], ball[2], places=7)
+        for group in before.arms:
+            self.assertEqual(after.arms[group].manual, before.arms[group].manual)

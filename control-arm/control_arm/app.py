@@ -168,6 +168,7 @@ class Window(W.QMainWindow):
         self.viewport.targetSelected.connect(self.select_ball)
         self.viewport.targetMoved.connect(self.move_ball)
         self.viewport.targetRotated.connect(self.rotate_ball)
+        self.viewport.visionBallMoved.connect(self.move_vision_ball)
         self.drag_axis = W.QComboBox()
         self.drag_axis.addItems([VIEW_MODE, "XY", "XZ", "YZ", "X", "Y", "Z"])
         self.drag_axis.currentTextChanged.connect(self.set_drag_axis)
@@ -227,6 +228,7 @@ class Window(W.QMainWindow):
             return
         self.stack.setCurrentIndex(index)
         self.viewport.target_rotation_enabled = PAGES[index] == "空间"
+        self.viewport.show_vision(PAGES[index] == "视觉")
         self.viewport.target_rotation = None
         if PAGES[index] != "模型":
             self.viewport.highlight_joint = None
@@ -253,6 +255,9 @@ class Window(W.QMainWindow):
 
     def rotate_ball(self, session, group, quaternion):
         self.call("edit_ball", session, group, quaternion=quaternion, latest=("target", group))
+
+    def move_vision_ball(self, session, xyz):
+        self.call("edit_vision_ball", session, xyz, latest="vision_ball")
 
     def clear_model_preview(self):
         self.preview_model = None
@@ -343,7 +348,6 @@ class Window(W.QMainWindow):
             self.group = next(iter(view.arms))
         if self.bound is None or self.bound[0] != view.session:
             self.clear_model_preview()
-            self.pages["视觉"].stop() if self.bound else None
         choices(self.arm, [(GROUP_LABELS.get(g, g), g) for g in view.arms], self.group)
         self.viewport.group = self.group
         for widget in self.pages.values():
