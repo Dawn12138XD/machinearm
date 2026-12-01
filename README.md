@@ -272,7 +272,17 @@ d-0.010e^{-d^2/(2\cdot0.020^2)}
 -0.004(1-3s^2+2s^3)+0.006\|q-q_0\|+0.12\theta .
 $$
 
-线性远场、20/8 mm 高斯和 8 mm 内的终端势阱保留来自 `ttt` 的连续定义。误差高于 2 mm 且改善不足 0.2 mm，或连续关节增量内积小于 $-10^{-4}\,\mathrm{rad}^2$，都计为一次平台或震荡，累计连续五轮后 `AdaptiveLRScheduler` 将增益乘 0.7，最低 0.35，并记录触发原因。目标较上次提交移动超过 10 mm 或姿态目标变化时重置调度器。搜索目标为 2 mm，工作台接受门限为 8 mm 和可选姿态 5°。候选通过后，控制循环调用五次规划和场景碰撞检查。运动中若目标换版，控制循环撤销旧轨迹，等待所选轴速度不高于 0.08 rad/s，再解最新目标。实际到达要求 TCP 在 10 mm、可选姿态 5°、速度 0.07 rad/s 门内连续驻留 0.25 s。[control-arm/control_arm/spatial.py:14](control-arm/control_arm/spatial.py#L14) · [control-arm/control_arm/backend/dual_arm_control.py:137](control-arm/control_arm/backend/dual_arm_control.py#L137) · [control-arm/control_arm/runtime.py:834](control-arm/control_arm/runtime.py#L834)
+线性远场、20/8 mm 高斯和 8 mm 内的终端势阱保留来自 `ttt` 的连续定义。误差高于 2 mm 且改善不足 0.2 mm，或连续关节增量内积小于 $-10^{-4}\,\mathrm{rad}^2$，都计为一次平台或震荡，累计连续五轮后 `AdaptiveLRScheduler` 将增益乘 0.7，最低 0.35，并记录触发原因。首次观测按实际可用轴数记录关节增量。目标较上次提交移动超过 10 mm 或姿态目标变化时重置调度器。搜索目标为 2 mm，候选通过位置门限与可选姿态 5° 检查后进入五次规划及场景碰撞检查。运动中若目标换版，控制循环撤销旧轨迹，等待所选轴速度不高于 0.08 rad/s，再解最新目标。[control-arm/control_arm/backend/dual_arm_control.py:137](control-arm/control_arm/backend/dual_arm_control.py#L137) · [control-arm/control_arm/runtime.py:838](control-arm/control_arm/runtime.py#L838)
+
+从当前 TCP 向上追溯参与求解的旋转关节。取根部 $c$ 为首轴上最靠近第二轴的点，单轴链取首轴锚点。在每条铰链轴上选固定偏移点 $h_i$，其中 $h_1=c$。相邻轴上两点间距离与关节角无关。将这些距离和末轴到 TCP 的距离相加，得到根部到 TCP 最大距离的外界 $R=\sum_i\lVert h_{i+1}-h_i\rVert$，末点为 TCP。用加权最小二乘收紧 $R$，内置双臂夹爪尖端约为 0.6261 m。链不满足条件时维持基础门限。
+
+$$
+\Delta=\max(0,\lVert p^*-c\rVert-R),\qquad
+d_{\rm accept}=0.008\,\mathrm m+\Delta,\qquad
+d_{\rm settle}=0.010\,\mathrm m+\Delta.
+$$
+
+PSO 继续用原目标 $p^*$ 算残差和显示目标球，径向超出量 $\Delta$ 只放宽位置接受与到达门限。实际到达还要求可选姿态误差不超过 5°、关节速度不超过 0.07 rad/s 并驻留 0.25 s。超范围时显示稳定跟踪状态及原始误差。[control-arm/control_arm/spatial.py:41](control-arm/control_arm/spatial.py#L41) · [control-arm/control_arm/runtime.py:914](control-arm/control_arm/runtime.py#L914)
 
 代码位置：[`ttt/trajectory_controller.py#L35`](ttt/trajectory_controller.py#L35) 及核心求解器 [`ttt/trajectory_controller.py#L98`](ttt/trajectory_controller.py#L98)
 

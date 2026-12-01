@@ -24,7 +24,7 @@ from .model import FrameHistory, Scene, capture_frames
 from .records import Archive, Telemetry, atomic_write, identifier
 from .rl_contract import PERIOD, action_target, constrain, observation
 from .spatial import (ORIENTATION_ACCEPT, POSITION_ACCEPT, POSITION_ARRIVAL, REQUEST_INTERVAL,
-                      IKJob, Target, Targets, orientation_error, solve)
+                      IKJob, ReachSphere, Target, Targets, orientation_error, reach_sphere, solve)
 from .trajectory import Reference, plan
 
 DT = PERIOD
@@ -72,6 +72,7 @@ class Arm:
     cancel: Event | None = None
     pso_start: float = -np.inf
     pso_target: Target | None = None  # world target last submitted to the solver
+    reach: ReachSphere | None = None  # fixed hinge-chain geometry for the selected TCP
     anneal: AdaptiveLRScheduler = field(default_factory=AdaptiveLRScheduler)
     retries: int = 0
     parameters: tuple = (PARTICLES, ITERATIONS)
@@ -266,6 +267,7 @@ class Runtime:
         arm.request = arm.cancel = arm.arrival_at = None
         arm.owner, arm.status = "空闲", status
         arm.result = arm.raw_action = None
+        arm.reach = None
         arm.replay.clear()
         self._hold(arm)
 
@@ -788,6 +790,8 @@ class Runtime:
             if bool(target.quaternion is not None) != arm.policy.pose_mode:
                 raise ValueError("位置或位姿目标与策略契约不符")
         arm.reference = Reference.stationary(q)
+        if arm.algorithm == "PSO":
+            arm.reach = reach_sphere(self.scene, self.data, arm.tcp, [arm.axes[i] for i in indices])
         arm.owner, arm.applied_version = arm.algorithm, -1
         arm.previous_action.fill(0.)
         arm.anneal = AdaptiveLRScheduler()
@@ -831,7 +835,7 @@ class Runtime:
         mj.mj_forward(self.scene.model, self.data)
 
 
-    def _run_pso(self, group, arm, now, version, target):
+    def _run_pso(self, group, arm, now, version, target, excess):
         indices = self.spatial_indices(arm)
         q, v = self._check_ready(arm, indices)
         if arm.applied_version >= 0 and arm.applied_version != version:
@@ -849,7 +853,7 @@ class Runtime:
                     arm.anneal.observe(group, error, angles-q[indices])
                     if np.any(abs(v[indices]) > STATIONARY_START):
                         arm.status = "等待关节稳定后重试"
-                    elif (error <= POSITION_ACCEPT and (angle is None or angle <= ORIENTATION_ACCEPT)
+                    elif (error <= POSITION_ACCEPT + excess and (angle is None or angle <= ORIENTATION_ACCEPT)
                             and np.max(abs(q[indices]-old_q)) <= FOLLOW_ERROR):
                         goal = q.copy()
                         goal[indices] = angles
@@ -858,9 +862,12 @@ class Runtime:
                         except ValueError as error:
                             raise ValueError(f"逆解通过，轨迹被拒绝：{error}") from error
                         arm.applied_version, arm.retries = version, 0
+                        if excess > 0.:
+                            arm.status = f"目标超范围 {excess*1000:.1f} mm，正在向可达边界运动"
                     else:
                         arm.retries += 1
-                        arm.status = f"本轮逆解未通过，残差 {error*1000:.1f} mm，等待重试"
+                        limit = (POSITION_ACCEPT + excess)*1000
+                        arm.status = f"本轮逆解未通过，残差 {error*1000:.1f} mm，位置门限 {limit:.1f} mm，等待重试"
         if arm.applied_version == version or arm.request or now-arm.pso_start < REQUEST_INTERVAL:
             return
         if np.any(abs(v[indices]) > STATIONARY_START):
@@ -904,7 +911,7 @@ class Runtime:
         arm.raw_action, arm.moving = action, tuple(indices)
         arm.status = "策略运行中"
 
-    def _arrive(self, arm, target, now):
+    def _arrive(self, arm, target, now, excess):
         if arm.owner == "PSO" and arm.applied_version < 0:
             return
         pose = self.tcp(arm)
@@ -916,10 +923,11 @@ class Runtime:
             mj.mju_quat2Mat(rotation, np.asarray(target.quaternion))
             angular_ok = orientation_error(rotation.reshape(3, 3), pose[:3, :3]) <= ORIENTATION_ACCEPT
         speed = max(abs(v[i]) for i in self.spatial_indices(arm))
-        settled = distance <= POSITION_ARRIVAL and angular_ok and speed <= SETTLE_V
+        settled = distance <= POSITION_ARRIVAL + excess and angular_ok and speed <= SETTLE_V
         arm.arrival_at = (arm.arrival_at or now) if settled else None
         if arm.arrival_at is not None and now-arm.arrival_at >= SETTLE_TIME:
-            arm.status = f"已到达并跟踪，TCP 误差 {distance*1000:.1f} mm"
+            status = "已稳定跟踪超范围目标" if excess > 0. else "已到达并跟踪"
+            arm.status = f"{status}，TCP 误差 {distance*1000:.1f} mm"
 
     def _tick_arm(self, group, arm, now, dt):
         spatial = arm.owner in ("PSO", "PPO", "SAC")
@@ -928,11 +936,12 @@ class Runtime:
             if target is None:
                 self._idle(arm, "目标无效或过期，任务已停止")
                 return
+            excess = arm.reach.excess(self.data, target.xyz) if arm.reach is not None else 0.
             if arm.owner == "PSO":
-                self._run_pso(group, arm, now, version, target)
+                self._run_pso(group, arm, now, version, target, excess)
             else:
                 self._run_policy(arm, target)
-            self._arrive(arm, target, now)
+            self._arrive(arm, target, now, excess)
         if arm.curve is not None:
             arm.elapsed = min(arm.curve.duration, arm.elapsed+dt)
             arm.reference = arm.curve.sample(arm.elapsed)

@@ -7,6 +7,7 @@ import tempfile
 from threading import Event
 import time
 import unittest
+from unittest.mock import patch
 
 import mujoco as mj
 import numpy as np
@@ -480,7 +481,10 @@ class TestPlatform(unittest.TestCase):
             data = json.loads(output.read_text(encoding="utf-8"))
             self.assertEqual(len(data), 16)
             self.assertEqual(len(set(d["session"] for d in data)), 1)
-            r.set_target("left", [10., 10., 10.])
+            for axis in r.spatial_indices(arm)[1:]:
+                r.fix("left", axis, True)
+            r.set_target("left", r.tcp(arm)[:3, 3] + [0., .04, 0.])
+            r.start_space("left")
             for _ in range(80):
                 r.tick()
                 time.sleep(.002)
@@ -490,6 +494,52 @@ class TestPlatform(unittest.TestCase):
             self.assertIn("本轮逆解未通过", arm.status)
         finally:
             r.close()
+
+    def test_pso_tracks_outside_target_without_changing_target_or_tolerances_inside(self):
+        r = Runtime("dual", self.archive)
+        self.addCleanup(r.close)
+        arm = r.arms["left"]
+        goal = np.array([-.0138, .5655, .0478])
+        start = r.tcp(arm)[:3, 3].copy()
+        t0 = time.monotonic()
+        r.set_target("left", goal)
+        r.start_space("left")
+        excess = arm.reach.excess(r.data, goal)
+        self.assertAlmostEqual(excess, .03425, places=4)
+        self.assertEqual(arm.reach.excess(r.data, start), 0.)
+        for step in range(275):
+            r.tick(now=t0+step*.02)
+            if arm.request:
+                arm.request[0].result(timeout=3)
+            if "已稳定跟踪超范围目标" in arm.status:
+                break
+        self.assertIn("已稳定跟踪超范围目标", arm.status)
+        self.assertGreater(arm.result[0], .008)
+        self.assertLessEqual(arm.result[0], .008+excess)
+        self.assertGreater(np.linalg.norm(r.tcp(arm)[:3, 3]-start), .15)
+        self.assertLessEqual(np.linalg.norm(r.tcp(arm)[:3, 3]-goal), .010+excess)
+        np.testing.assert_array_equal(r.targets.get("left", t0+step*.02)[1].xyz, goal)
+        r.stop("left")
+        self.assertIsNone(arm.reach)
+
+    def test_pso_outside_target_still_rejects_a_colliding_trajectory(self):
+        r = Runtime("dual", self.archive)
+        self.addCleanup(r.close)
+        arm = r.arms["left"]
+        r.set_target("left", [-.0138, .5655, .0478])
+        r.start_space("left")
+        with patch.object(r.scene, "collision", return_value=True) as collision:
+            now = time.monotonic()
+            for step in range(100):
+                r.tick(now=now+step*.02)
+                if arm.request:
+                    arm.request[0].result(timeout=3)
+                if arm.owner == "空闲":
+                    break
+            collision.assert_called()
+        self.assertIn("逆解通过，轨迹被拒绝", arm.status)
+        self.assertIsNone(arm.active_goal)
+        self.assertIsNone(arm.curve)
 
     def test_tcp_version_precise_fk_pso_and_source_retained(self):
         entry = {"group": "left", "id": "probe", "anchor": "site:left_gripper_tip",

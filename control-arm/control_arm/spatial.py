@@ -2,11 +2,15 @@
 
 Target/Targets retain session and capture times. IKJob freezes the full-scene
 qpos and effective bounds. solve adapts named TCPs to backend/dual_arm_control.py.
+ReachSphere derives a geometric outer reach from model.py's MuJoCo chain;
+runtime.py uses its radial excess for position acceptance and arrival.
+REACH_FIT_STEPS=8 and REACH_FIT_EPS=1e-6 m bound the link-length fit.
 """
 from dataclasses import dataclass
 from threading import Event
 from time import monotonic
 
+import mujoco as mj
 import numpy as np
 
 from .backend.dual_arm_control import ITERATIONS, PARTICLES, orientation_error, solve_tracking_ik
@@ -19,6 +23,64 @@ POSITION_ARRIVAL = .010
 ORIENTATION_ACCEPT = np.deg2rad(5.)
 REQUEST_INTERVAL = .12
 SOLVE_BUDGET = .30  # seconds, cooperative cancellation between generations
+REACH_FIT_STEPS, REACH_FIT_EPS = 8, 1.e-6
+_HINGE = mj.mjtJoint.mjJNT_HINGE
+
+
+@dataclass(frozen=True)
+class ReachSphere:
+    root_joint: int
+    root_offset: float  # meters along the first hinge axis
+    radius: float  # geometric outer bound in meters
+
+    def excess(self, data, xyz):
+        root = data.xanchor[self.root_joint] + self.root_offset * data.xaxis[self.root_joint]
+        return max(0., float(np.linalg.norm(xyz-root)) - self.radius)
+
+
+def reach_sphere(scene, data, tcp, joints):
+    """Bound root-to-TCP distance using invariant distances between hinge axes."""
+    model = scene.model
+    kind, name = tcp.split(":", 1)
+    body = model.body(name).id if kind == "body" else int(model.site_bodyid[model.site(name).id])
+    wanted = {joint.id for joint in joints}
+    chain = []
+    while body and wanted:
+        if model.body_jntnum[body]:
+            joint = int(model.body_jntadr[body])
+            if model.body_jntnum[body] != 1 or model.jnt_type[joint] != _HINGE:
+                return None
+            chain.append(joint)
+            wanted.discard(joint)
+        body = int(model.body_parentid[body])
+    if wanted or not chain:
+        return None
+    chain.reverse()
+    anchors, axes = data.xanchor[chain], data.xaxis[chain]
+    tcp_xyz = scene.pose(data, tcp)[:3, 3]
+    count = len(chain)
+    offset = 0.
+    # The closest point to the second axis locates the shoulder on the root axis.
+    if count > 1 and np.linalg.norm(np.cross(axes[0], axes[1])) > .01:
+        offset = float(np.linalg.lstsq(np.column_stack((axes[0], -axes[1])),
+                                       anchors[1]-anchors[0], rcond=None)[0][0])
+    anchors[0] += offset * axes[0]
+    links = np.diff(np.vstack((anchors, tcp_xyz)), axis=0)
+    if count > 1:
+        # A point slides along each downstream hinge axis. Distances between
+        # consecutive points stay invariant for any hinge angle.
+        directions = np.zeros((count, 3, count-1))
+        for i in range(count-1):
+            directions[i, :, i] = axes[i+1]
+            directions[i+1, :, i] = -axes[i+1]
+        shifts = np.zeros(count-1)
+        for _ in range(REACH_FIT_STEPS):
+            lengths = np.linalg.norm(links + directions @ shifts, axis=1)
+            weights = 1. / np.sqrt(np.maximum(lengths, REACH_FIT_EPS))
+            shifts = np.linalg.lstsq((directions*weights[:, None, None]).reshape(-1, count-1),
+                                     (-links*weights[:, None]).ravel(), rcond=None)[0]
+        links += directions @ shifts
+    return ReachSphere(chain[0], offset, float(np.linalg.norm(links, axis=1).sum()))
 
 
 @dataclass(frozen=True)

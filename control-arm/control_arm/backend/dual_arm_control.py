@@ -20,7 +20,7 @@ Parameter index (SI units):
   LEARN_FLOOR .35 (.25–.6), DECAY .7 (.6–.85): damp repeated failed updates.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import logging
 
 import mujoco as mj
@@ -142,11 +142,11 @@ class AdaptiveLRScheduler:
     gain: float = 1.
     count: int = 0
     error: float = np.inf
-    delta: np.ndarray = field(default_factory=lambda: np.zeros(7))
+    delta: np.ndarray | None = None
 
     def observe(self, side, error, delta):
         plateau = error > TOLERANCE and error >= self.error - .0002
-        reversal = np.dot(delta, self.delta) < -.0001
+        reversal = self.delta is not None and np.dot(delta, self.delta) < -.0001
         self.count = self.count + 1 if plateau or reversal else 0
         self.error, self.delta = error, delta
         if self.count >= 5 and self.gain > LEARN_FLOOR:
