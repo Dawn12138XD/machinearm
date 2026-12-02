@@ -228,12 +228,13 @@ class JointWindow(W.QMainWindow):
 
     def toggle_link(self):
         entry = self.links[self.group]
+        release_status = None
         if entry.link:
             failed = entry.link.read.status.startswith("串口故障")
-            entry.link.close()
+            release_status = entry.link.close()
             entry.link = None
             if not failed:
-                self.notice.setText("已释放端口。已发送的运动请求将撤销并请求板端保持。")
+                self.notice.setText(f"已释放端口 · {release_status}" if release_status else "已释放端口。")
                 return
         if not entry.port:
             self.notice.setText("请先选 COM，必要时刷新串口列表。")
@@ -245,7 +246,8 @@ class JointWindow(W.QMainWindow):
             self.file = type(self.file)(self.file.path, self.file.scene_id, self.file.model_version, self.file.axes)
             entry.control = ArmControl(self.group, self.file)
             entry.link = H7Link(entry.port, entry.control)
-            self.notice.setText("正在读取真实反馈和板载限位。")
+            message = "正在读取真实反馈和板载限位。"
+            self.notice.setText(f"{release_status} · {message}" if release_status else message)
         except (ValueError, OSError, KeyError, TypeError) as exc:
             self.notice.setText(f"档案读取失败 · {exc}")
 

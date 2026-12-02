@@ -104,13 +104,13 @@ Qt 与模拟串口用例核验原版 `0x81` 即时映射、`0x84` 写入回读�
 
 ## Control2 关节控制与姿态标定
 
-工作台菜单 **7** 打开迁移到 Control2 的姿态标定，**8** 打开实机关节角度控制。也可双击 [control2/start.bat:1](../control2/start.bat#L1) 直接进入 Control2 菜单。默认场景是双臂夹爪。标定和控制共用 H7 通信与原有本机标定 JSON，控制页通过带板卡身份、超时和板端保持机制的扩展 H7 协议执行运动。单独搬迁安装时，使用这两项功能须带上并列的 Control2 目录。[Control2 操作说明](../control2/README.md) · [Control2 数据流与实现](../control2/README.md#数据流与实现)
+工作台菜单 **7** 打开 Control2 姿态标定，**8** 打开实机关节角度控制。也可双击 [control2/start.bat:1](../control2/start.bat#L1) 直接进入 Control2 菜单。默认场景是双臂夹爪。标定和控制共用 H7 通信与本机标定 JSON。控制页支持原版 H7 的 `0x81` 回读和逐轴指令，以及扩展 H7 的 `0x84` 回读和受保护指令。使能前须匹配设备、验证映射、保存限幅并读到板端软限位。单独搬迁安装时须带上并列的 Control2 目录。[Control2 操作说明](../control2/README.md) · [Control2 数据流与实现](../control2/README.md#数据流与实现)
 
 ## 数据流与实现
 
 ### Control2 关节控制与姿态标定
 
-菜单 **7** 通过兼容入口加载 `control2/calibration_app.py`，菜单 **8** 由 `control2/start.bat` 加载 `control2/joint_app.py`。两者复用工作台的 `model.py`、`viewport.py` 和 H7 编解码库。原有标定档案仍由两者读取，关节控制在模型坐标调用 `trajectory.py` 的五次规划。完整的通信、状态、失败分支及验收链路见 [Control2 数据流与实现](../control2/README.md#数据流与实现)。
+菜单 **7** 通过兼容入口加载 `control2/calibration_app.py`，菜单 **8** 由 `control2/start.bat` 加载 `control2/joint_app.py`。两者通过 `control2/h7_link.py` 共用 H7 串口线程逻辑与工作台的帧编解码库，并复用 `model.py`、`viewport.py`。关节控制从共用档案读取标定，在模型坐标调用 `trajectory.py` 生成五次参考，再由 `h7_link.py` 按板卡协议发送。[control2/h7_link.py:51](../control2/h7_link.py#L51) · [Control2 数据流与实现](../control2/README.md#数据流与实现)
 
 公共链路由 `start.bat` 选择场景和页面，`__main__.py` 创建窗口，`app.py` 把页面事件提交给 `runtime.py` 的控制循环。每臂独立获取控制权。循环发布快照，由 `viewport.py` 绘制物理状态、`pages.py` 更新数值与反馈。下表文件相对于 `control-arm/`。[start.bat:18](start.bat#L18) · [control_arm/__main__.py:7](control_arm/__main__.py#L7) · [control_arm/app.py:84](control_arm/app.py#L84) · [control_arm/runtime.py:1248](control_arm/runtime.py#L1248)
 
@@ -141,7 +141,7 @@ Qt 与模拟串口用例核验原版 `0x81` 即时映射、`0x84` 写入回读�
 | PSO 停止搜索 / 接受 / 到达 | 2 mm / 8 mm / 10 mm，位姿接受与到达均为 5° | 接受和到达的位置门限加上 `max(点到根部距离 − 根部到 TCP 几何外半径, 0)`。到达还需关节速度不超过 0.07 rad/s 且连续驻留 0.25 s。场景碰撞、轴限位、反馈及姿态门限继续生效。[control_arm/backend/dual_arm_control.py:38](control_arm/backend/dual_arm_control.py#L38) · [control_arm/spatial.py:46](control_arm/spatial.py#L46) · [control_arm/runtime.py:1024](control_arm/runtime.py#L1024) |
 | PSO 可达外半径 | 启动时按当前铰链链和所选 TCP 计算，内置双臂夹爪尖端约 0.6261 m | 根部取首关节轴靠近第二关节轴的位置。链几何拟合 `REACH_FIT_STEPS=8`（正整数）、`REACH_FIT_EPS=1 µm`（正值）用于减小外半径上界。链不满足几何推导条件时用基础门限。[control_arm/spatial.py:31](control_arm/spatial.py#L31) |
 | 历史坐标 `FRAME_HISTORY_SAMPLES` / `FRAME_TIME_TOLERANCE_S` | 512 个样本 / 1 µs | 缓存建议 256–1024 个有效样本。增大可查询的时间跨度并增加内存。1 µs 用于容纳时刻文本舍入。 [control_arm/model.py:29](control_arm/model.py#L29) |
-| H7 反馈新鲜度与租约 | 主机年龄最多 200 ms。`0x84` 轴 CAN 年龄最多 150 ms，组内差最多 80 ms，板端租约 300 ms。`0x81` 使用 CAN 离线标志（原固件阈值 600 ms） | `h7.py` 处理状态。`0x81` 只驱动显示。`0x84` 还参与运动检查与停止。 |
+| 工作台 H7 反馈新鲜度与租约 | 主机年龄最多 200 ms。`0x84` 轴 CAN 年龄最多 150 ms，组内差最多 80 ms，板端租约 300 ms。`0x81` 使用 CAN 离线标志（原固件阈值 600 ms） | `h7.py` 处理状态。工作台内置实机页用 `0x81` 显示姿态，用 `0x84` 核验运动与停止。Control2 原版逐轴控制见 [Control2 数据流与实现](../control2/README.md#数据流与实现)。 |
 | 单臂下垂参考及安装 | J1–J7 分别为 `[-69, -88, 0, 0, 0, 0, 0]°`，关节倍率 1∶1。基座高 0.62 m，单位四元数 `(0.5, 0.5, 0.5, 0.5)` | 来自达妙网页与 CAD 基准，定义在 `hardware.py` 和 `model.py`，适用于内置 `arm4` 实机场景。实体安装变更时需重新核对。 |
 | 方向、倍率、电机限位、制动余量 | ±1、正实数、在 ±12.5 rad 的等效电机角内、余量必须大于 0° | 电机限位按方向和倍率换算为模型范围。每轴需有可用交集且包含用户零位，余量按设备实测填写。 |
 | 达妙 Flash 写入和回读 | 七轴静止阈值 0.025 rad/s，写入 ACK 等待 3 s，独立读取等待 0.14 s，下垂角回读偏差最多 2 电机° | 静止阈值在 `hardware.py`，时间和比对阈值在 `backend/dm_motor_serial/h7.py`，用于板卡维护。板端默认方向为 +1、零偏为 0°、未标定。限位范围与默认值见[板卡标定](#达妙-h7-板卡-flash-标定)。 |

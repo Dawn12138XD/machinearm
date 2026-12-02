@@ -1,6 +1,6 @@
 from math import degrees
 from pathlib import Path
-from struct import unpack
+from struct import pack, unpack
 import tempfile
 from time import monotonic, sleep
 import unittest
@@ -22,6 +22,34 @@ class LaggingPort(SimulatedPort):
         count = super().write(data)
         if data[2] == 0x2A:
             self.position[:] = before
+        return count
+
+
+class OriginalH7Port(SimulatedPort):
+    """Original H7 uses indexed writes and reports motor state separately from ACKs."""
+
+    def __init__(self):
+        super().__init__(42)
+        self.reply_uid = False
+        self.change_enable_state = True
+        self.drop_enable_ack = False
+
+    def write(self, data):
+        count = super().write(data)
+        cmd, payload = self.sent[-1]
+        if cmd == 0x01:
+            slot, = payload
+            assert 0 <= slot < 7
+            result = int(self.reject == cmd)
+            if not result and self.change_enable_state:
+                self.enabled[slot] = 1
+            # An unrelated ACK must never satisfy this enable transaction.
+            self.rx.extend(self.frame(0x82, b"\x10\x00"))
+            if not self.drop_enable_ack:
+                self.rx.extend(self.frame(0x82, bytes([cmd, result])))
+        elif cmd == 0x10:
+            slot, _ = unpack("<Bf", payload)
+            self.rx.extend(self.frame(0x82, bytes([cmd, int(not self.enabled[slot])])))
         return count
 
 
@@ -73,6 +101,14 @@ class TestJointControl(unittest.TestCase):
         self.wait(self.win.enable_button.isEnabled)
         self.win.enable_button.click()
         self.wait(lambda: self.win.rows[self.LEFT].target.isEnabled())
+
+    def original_h7(self):
+        file = self.win.file
+        file.save("left", "mapping", "usb:COM801", {self.LEFT: (3, Mapping(0., 0., -1, 2., verified=True))})
+        file.save("left", "limits", "usb:COM801", {self.LEFT: (3, MotorLimits(-75., 75., 2.))})
+        board = self.boards["COM801"] = OriginalH7Port()
+        board.position[2] = -4.
+        return board
 
     def test_target_feedback_shared_scene_and_stop_order(self):
         win = self.win
@@ -132,7 +168,7 @@ class TestJointControl(unittest.TestCase):
         self.assertNotIn(0x02, self.commands())
         self.assertNotIn(0x2A, self.commands()[self.commands().index(0x2C):])
 
-    def test_wrong_board_blocks_and_legacy_remains_read_only(self):
+    def test_wrong_board_and_unverified_legacy_mapping_block_motion(self):
         self.connect(2)
         self.wait(lambda: "身份" in self.win.state("left").status)
         self.assertFalse(self.win.enable_button.isEnabled())
@@ -144,10 +180,85 @@ class TestJointControl(unittest.TestCase):
         self.connect(1)
         self.wait(lambda: self.win.rows[self.LEFT].target_text.text() == "4.000° · 跟随")
         self.assertFalse(self.win.enable_button.isEnabled())
-        self.assertIn("0x84", self.win.enable_status.text())
+        self.assertIn("0x81", self.win.enable_status.text())
         self.assertIn("映射验证", self.win.enable_status.text())
         self.assertIn("安全余量", self.win.enable_status.text())
         self.assertEqual(self.commands(), [])
+
+    def test_original_h7_enable_position_hold_and_disable(self):
+        board = self.original_h7()
+        self.connect(1)
+        self.enable()
+        motion = [(cmd, payload) for cmd, payload in board.sent if cmd not in self.QUERY]
+        self.assertEqual(motion, [(0x01, b"\x02")])
+        self.assertEqual(board.enabled, [0, 0, 1, 0, 0, 0, 0])
+        self.assertEqual(self.win.rows[self.LEFT].target_text.text(), "2.000° · 跟随")
+        self.win.rows[self.LEFT].target.setValue(5000)
+        self.wait(lambda: (0x10, pack("<Bf", 2, -10.)) in board.sent)
+        board.position[2] = -8.
+        self.wait(lambda: self.win.state("left").joints[self.LEFT].actual == 4.)
+        with patch.object(W.QMessageBox, "question", return_value=W.QMessageBox.StandardButton.Yes):
+            self.win.disable_button.click()
+        self.wait(lambda: not board.enabled[2] and self.win.state("left").phase == "idle")
+        motion = [(cmd, payload) for cmd, payload in board.sent if cmd not in self.QUERY]
+        self.assertEqual(motion[-2:], [(0x10, pack("<Bf", 2, -8.)), (0x02, b"\x02")])
+        self.assertTrue(all(payload[0] == 2 for _, payload in motion))
+        self.win.connect_button.click()
+        self.assertTrue(board.closed)
+
+    def test_original_h7_ack_rejection_can_retry_and_disconnect_holds(self):
+        board = self.original_h7()
+        board.reject = 0x01
+        self.connect(1)
+        self.wait(self.win.enable_button.isEnabled)
+        self.win.enable_button.click()
+        self.wait(lambda: self.win.state("left").phase == "locked")
+        self.assertIn("拒绝 0x01", self.win.state("left").status)
+        self.assertFalse(self.win.rows[self.LEFT].target.isEnabled())
+        self.assertEqual(self.commands(), [0x01])
+        board.reject = None
+        self.enable()
+        self.win.connect_button.click()
+        self.assertTrue(board.closed)
+        self.assertEqual(self.commands(), [0x01, 0x01, 0x10])
+        self.assertIn("保持请求已应答", self.win.notice.text())
+
+    def test_original_h7_ack_without_motor_enable_keeps_target_locked(self):
+        board = self.original_h7()
+        board.change_enable_state = False
+        self.connect(1)
+        self.wait(self.win.enable_button.isEnabled)
+        with patch("control2.joint_control.ENABLE_TIMEOUT", .4):
+            self.win.enable_button.click()
+            self.wait(lambda: self.win.state("left").phase == "locked")
+        self.assertFalse(self.win.rows[self.LEFT].target.isEnabled())
+        self.assertEqual(self.commands(), [0x01])
+
+    def test_original_h7_missing_enable_ack_holds_the_enabled_axis(self):
+        board = self.original_h7()
+        board.drop_enable_ack = True
+        self.connect(1)
+        self.wait(self.win.enable_button.isEnabled)
+        self.win.enable_button.click()
+        self.wait(lambda: self.win.state("left").phase == "locked")
+        self.assertIn("未收到 0x82 / 命令 0x01", self.win.state("left").status)
+        self.assertEqual(self.commands(), [0x01, 0x10])  # Hold the actually enabled axis.
+        self.assertFalse(self.win.rows[self.LEFT].target.isEnabled())
+
+    def test_original_h7_lost_feedback_stops_references_and_reports_unconfirmed_hold(self):
+        board = self.original_h7()
+        self.connect(1)
+        self.enable()
+        self.win.rows[self.LEFT].target.setValue(5000)
+        self.wait(lambda: 0x10 in self.commands())
+        board.reply_feedback = False
+        self.wait(lambda: self.win.state("left").phase == "locked"
+                  and not self.win.rows[self.LEFT].target.isEnabled())
+        self.assertIn("原版 H7 可能继续执行上一目标", self.win.state("left").status)
+        sent = self.commands()
+        self.win.connect_button.click()
+        self.assertIn("原版 H7 可能继续执行上一目标", self.win.notice.text())
+        self.assertEqual(self.commands(), sent)
 
     def test_enable_ack_failure_never_unlocks_targets(self):
         board = self.boards["COM801"]

@@ -1,5 +1,5 @@
 """joint_app.py targets + pose_calibration.py + h7_link.py feedback
-    -> guarded session -> control_arm/trajectory.py quintic -> H7 reference
+    -> ArmControl interlocks -> control_arm/trajectory.py quintic -> h7_link.py
     -> model-coordinate JointSnapshot for the actual sliders and viewport.
 
 ArmControl is owned by the H7 polling thread. The UI posts the newest value per
@@ -90,7 +90,6 @@ class ArmControl:
 
     def _snapshot(self, sample, identity, now):
         matching = self.device is not None and identity == self.device
-        timed = matching and sample is not None and sample.ages is not None
         joints = {}
         for key, axis in self.axes.items():
             row = self.mapping.get(key)
@@ -113,26 +112,23 @@ class ArmControl:
                                      and state.state == 1)
         blockers = self._enable_blockers(sample, matching, now)
         can_enable = not blockers and self.phase in ("idle", "locked")
-        can_disable = bool(self.verified_connection and (self.attempted or (timed and
-                           any(sample.valid(now, slot) and sample.states[slot].state == 1
-                               for slot in self._stop_slots())))
+        can_check_stop = sample is not None and (sample.ages is not None or self.board is not None)
+        can_disable = bool(self.verified_connection and (self.attempted or
+                           (can_check_stop and any(j.enabled for j in joints.values())))
                            and self.phase not in ("hold", "settle", "disable", "confirm"))
         status = self.status
         if self.phase == "idle":
-            status = ("0x81 只读反馈" if sample and sample.ages is None else
-                      blockers[0] if blockers else "已失能 · 可使能")
-        if self.phase in ("idle", "locked"):
-            hint = "；".join(blockers) if blockers else "校验通过，可使能当前臂"
-        else:
-            hint = status
-        return ArmSnapshot(self.phase, status, can_enable, can_disable, MappingProxyType(joints), hint)
+            status = blockers[0] if blockers else "已失能 · 可使能"
+        hint = ("；".join(blockers) or "校验通过，可使能当前臂") if self.phase in ("idle", "locked") else status
+        protocol = "H7 原版 0x81 · " if sample and sample.ages is None else ""
+        return ArmSnapshot(self.phase, status, can_enable, can_disable, MappingProxyType(joints), protocol + hint)
 
     def _enable_blockers(self, sample, matching, now):
         reasons = []
         if sample is None:
             reasons.append("等待有效反馈")
-        elif sample.ages is None:
-            reasons.append("当前仅收到 0x81，只读回读。使能需要支持 0x84 和受保护指令的 H7 固件")
+        elif sample.ages is None and not self.verified_connection:
+            reasons.append("原版 H7 使能需要 USB 序列号与当前臂标定匹配")
         if not self.mapping:
             reasons.append("当前臂没有姿态映射，请先在标定页保存")
         elif sample is not None and not matching:
@@ -141,7 +137,7 @@ class ArmControl:
             if not any(ref.verified for _, ref in self.mapping.values()):
                 reasons.append("请先完成并确认映射验证")
             reasons.append("请为运动轴保存匹配的上下限和安全余量")
-        if sample is None or sample.ages is None or not matching:
+        if sample is None or not matching:
             return reasons
         if self.board is None:
             reasons.append("尚未读到 Flash 软限位，程序会重试")
@@ -170,7 +166,7 @@ class ArmControl:
 
     @staticmethod
     def _valid(sample, now, slots, *, expected=None, still=False):
-        if not sample or not sample.valid_group(now, slots):
+        if not sample or not slots or (sample.ages is not None and not sample.valid_group(now, slots)):
             return False
         for slot in slots:
             axis = feedback_axis(sample, slot + 1, now)
@@ -199,8 +195,9 @@ class ArmControl:
 
     def process(self, wire, sample, identity):
         now = monotonic()
-        if sample and sample.ages is not None:
-            self.verified_connection = bool(self.device and identity == self.device)
+        if sample:
+            self.verified_connection = bool(self.device and identity == self.device
+                                            and (sample.ages is not None or wire.legacy))
         with self._lock:
             intent, self._intent = self._intent, None
             pending, self._pending = self._pending, {}
@@ -248,6 +245,8 @@ class ArmControl:
                 and self._valid(sample, now, slots, still=True) and self._inside()):
             raise ValueError("使能中断：反馈失效、越界、仍在运动或等待超时")
         if self.remaining:
+            if any(sample.states[slot].state != 1 for slot in self.attempted):
+                return
             slot = self.remaining.pop(0)
             if sample.states[slot].state != 0:
                 raise ValueError("待使能轴已由其他操作使能")
@@ -296,7 +295,7 @@ class ArmControl:
         if any(not self.board.min_deg[slot] <= value <= self.board.max_deg[slot]
                for slot, value in positions.items()):
             raise ValueError("电机参考越出板载限位")
-        wire.reference(positions, self._lock, self._ordinary_allowed)
+        wire.reference(positions, self._lock, self._ordinary_allowed, sample)
 
     def _start_stop(self, wire, now):
         self.targets.clear()
@@ -304,9 +303,9 @@ class ArmControl:
         if not self.verified_connection:
             raise ValueError("无法确认板卡身份，未发送失能")
         self.phase, self.status = "hold", "请求板端保持"
-        wire.hold()
-        self._hold_at = monotonic()
         self.remaining = list(self._stop_slots())
+        wire.hold(self.remaining, self.board)
+        self._hold_at = monotonic()
         self._stopping = tuple(self.remaining)
         self._deadline = now + STOP_TIMEOUT
         self._settled_at = None
@@ -342,13 +341,19 @@ class ArmControl:
         self.phase, self.status = "locked", reason
         if self.attempted and self.verified_connection:
             try:
-                wire.hold()
-            except OSError:
-                self.status += " · 保持未确认，等待板端租约"
+                wire.hold(self._stop_slots(), self.board)
+            except OSError as exc:
+                self.status += " · " + self._hold_error(wire, exc)
 
     def release(self, wire):
         if self.attempted and self.verified_connection:
             try:
-                wire.hold()
-            except OSError:
-                pass
+                wire.hold(self._stop_slots(), self.board)
+                return "保持请求已应答"
+            except OSError as exc:
+                return self._hold_error(wire, exc)
+        return None
+
+    @staticmethod
+    def _hold_error(wire, exc):
+        return str(exc) if wire.legacy else "保持未确认，等待板端租约"
