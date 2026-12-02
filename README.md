@@ -30,9 +30,9 @@
 
 工作台的界面、算法、状态与执行文件按功能列在 [Control Arm 数据流与实现](control-arm/README.md#数据流与实现)。鼠标按键、PSO 开始及双目框选顺序见 [PSO 目标球与双目框选](control-arm/README.md#pso-目标球与双目框选)。
 
-菜单 **7** 打开独立姿态映射与限幅界面，默认加载双臂夹爪模型。左右臂分别绑定 H7 设备并生成 JSON，仿真预览和实测映射验证共用固定三维视口。[control-arm/start.bat:127](control-arm/start.bat#L127) · [标定操作](control-arm/README.md#独立姿态映射与限幅) · [标定数据流](control-arm/README.md#数据流与实现)
+Control2 提供实机关节控制和只读姿态标定。从 [control2/start.bat:1](control2/start.bat#L1) 选 **1** 或 **2**，或从 Control Arm 选 **8** 或 **7**。两者共享 H7 串口解析和场景标定档案。 [Control2 数据流与实现](control2/README.md#数据流与实现)
 
-从 `control-arm/start.bat` 选 **4 → 1** 进入 `arm4` 单臂实机。在硬件页选实际 COM 并连接。原版 H7 的 `0x81` 反馈支持查看原始角与三维姿态。带身份和 CAN 年龄的 `0x84` 支持工作台运动。需要运动时，连接并核验设备档案，加载已有标定或保存 H7 运动标定，再确认零位、使能所需轴并提交目标。选 **4 → 2** 或 **1 → 3** 进入 `arm4_final_gripper` 双臂实机，分别加载两臂标定，双臂运动使用两侧新鲜反馈。[control-arm/start.bat:92](control-arm/start.bat#L92) · [实机操作说明](control-arm/README.md#实机连接标定与存零) · [固件协议](control-arm/firmware/README.md#串口协议)
+从 `control-arm/start.bat` 选 **4 → 1** 进入 `arm4` 单臂实机。在硬件页选实际 COM 并连接。原版 H7 的 `0x81` 反馈支持查看原始角与三维姿态。带身份和 CAN 年龄的 `0x84` 支持工作台运动。需要运动时，连接并核验设备档案，加载已有标定或保存 H7 运动标定，再确认零位、使能所需轴并提交目标。选 **4 → 2** 或 **1 → 3** 进入 `arm4_final_gripper` 双臂实机，分别加载两臂标定，双臂运动使用两侧新鲜反馈。[control-arm/start.bat:94](control-arm/start.bat#L94) · [实机操作说明](control-arm/README.md#实机连接标定与存零) · [固件协议](control-arm/firmware/README.md#串口协议)
 
 在「标定 → 达妙 H7 板卡 Flash 标定」查看当前下垂零偏、极性和逐轴软限位。使用 `0x84` 的板卡可在登记后从工作台写入标定，等待 ACK 和匹配回读，确认三维模型已更新。原版 H7 继续由达妙网页写入，关闭网页串口后在工作台重新连接读取。部分轴反馈无效时，视口列出轴号，硬件表标记 CAN 离线。[H7 操作](control-arm/README.md#达妙-h7-板卡-flash-标定) · [H7 数据流](control-arm/README.md#数据流与实现)
 
@@ -251,7 +251,9 @@ $$
 q=q_0+\frac{m-m_0}{sr},\qquad m=m_0+sr(q-q_0),\qquad s\in\{-1,+1\},\quad r>0.
 $$
 
-将电机上下限 $m_-,m_+$ 分别代入并排序得到区间 $[q_-,q_+]$。匹配同一设备与电机 ID、人工通过映射验证并填入模型侧安全余量 $\delta$ 后，计算 $[q_-+\delta,q_+-\delta]\cap[q_{\mathrm{MJCF,min}},q_{\mathrm{MJCF,max}}]$。仅保存包含 $q_0$ 且宽度大于零的有效输出范围。该公式适用于连续角度与线性独立传动。验证视图直接用换算后的角度更新正向运动学，超模型限位时如实显示并提示。[control-arm/control_arm/pose_calibration.py:37](control-arm/control_arm/pose_calibration.py#L37) · [control-arm/control_arm/pose_calibration.py:204](control-arm/control_arm/pose_calibration.py#L204)
+将电机上下限 $m_-,m_+$ 分别代入并排序得到区间 $[q_-,q_+]$。匹配同一设备与电机 ID、人工通过映射验证并填入模型侧安全余量 $\delta$ 后，计算 $[q_-+\delta,q_+-\delta]\cap[q_{\mathrm{MJCF,min}},q_{\mathrm{MJCF,max}}]$。仅保存包含 $q_0$ 且宽度大于零的有效输出范围。该公式适用于连续角度与线性独立传动。验证视图直接用换算后的角度更新正向运动学，超模型限位时如实显示并提示。[control2/pose_calibration.py:37](control2/pose_calibration.py#L37) · [control2/pose_calibration.py:208](control2/pose_calibration.py#L208)
+
+Control2 目标以模型度提交，转换为弧度交给五次规划。快速输入只保留当前每轴最新目标，续规划从上一参考的 $(q,\dot q,\ddot q)$ 接续。按传动倍率 $r$ 约束模型速度和加速度，分别取 $\min(0.35,1.5/r)$ rad/s 与 $\min(0.75,3.5/r)$ rad/s²。规划使用已验证标定交集与板端 Flash 软限位，发送前将模型参考换算为电机度。反馈姿态经逆映射只用于实测显示及控制检查。[control2/joint_control.py:241](control2/joint_control.py#L241) · [control-arm/control_arm/trajectory.py:63](control-arm/control_arm/trajectory.py#L63)
 
 ### 4.3 刚体动力学建模与阶梯 PD 闭环控制律（含指令自动执行机制）
 代码位置：[`models/arm4/arm4.xml#L59`](models/arm4/arm4.xml#L59) 及执行模块 [`ttt/dynamics_simulator.py#L26`](ttt/dynamics_simulator.py#L26)

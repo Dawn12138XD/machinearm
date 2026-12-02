@@ -1,0 +1,330 @@
+"""joint_app.py targets + pose_calibration.py + h7_link.py feedback
+    -> guarded session -> control_arm/trajectory.py quintic -> H7 reference
+    -> model-coordinate JointSnapshot for the actual sliders and viewport.
+
+ArmControl is owned by the H7 polling thread. The UI posts the newest value per
+axis or an interlock request and reads immutable snapshots.
+"""
+from dataclasses import dataclass
+from math import degrees, isfinite, radians
+from threading import Lock
+from time import monotonic
+from types import MappingProxyType
+
+import numpy as np
+
+from control_arm.hardware import MOTOR_ACCEL_MAX, MOTOR_SPEED_MAX
+from control_arm.trajectory import Reference, plan
+
+from .h7_link import STILL_RAD_S, feedback_axis
+
+MODEL_SPEED, MODEL_ACCEL, MODEL_JERK = .35, .75, 12.  # rad/s, rad/s², rad/s³
+FOLLOW_ERROR = .20  # rad from the executed model reference
+ENABLE_TIMEOUT, STOP_TIMEOUT, STILL_TIME = 5., 3., .20  # seconds
+
+
+@dataclass(frozen=True)
+class JointState:
+    actual: float | None
+    target: float | None
+    bounds: tuple
+    fresh: bool
+    enabled: bool | None
+    status: str
+
+
+@dataclass(frozen=True)
+class ArmSnapshot:
+    phase: str
+    status: str
+    can_enable: bool
+    can_disable: bool
+    joints: object
+
+
+class ArmControl:
+    def __init__(self, group, calibration):
+        self.group = group
+        section = calibration.arms[group]["mapping"]
+        self.device = section[0] if section else None
+        self.mapping = section[2] if section else {}
+        self.axes = calibration.axes[group]
+        limits = calibration.arms[group]["limits"]
+        self.calibrated = {
+            key: calibration.get_joint_limits(group, key, device_id=self.device)["effective_control_limits"]
+            for key in self.mapping} if limits and limits[0] == self.device else {}
+        self.bounds = {}
+        self.actual, self.targets = {}, {}
+        self.board = None
+        self.phase, self.status = "idle", "等待反馈"
+        self.verified_connection = False
+        self.attempted = set()
+        self.remaining = []
+        self.curve = None
+        self._settled_at = None
+        self._deadline = 0.
+        self._lock = Lock()
+        self._intent = None
+        self._pending = {}
+        self.snapshot = self._snapshot(None, None, monotonic())
+
+    def request(self, action):
+        with self._lock:
+            allowed = {"enable": self.snapshot.can_enable, "disable": self.snapshot.can_disable}.get(action)
+            if self._intent is not None or not allowed:
+                raise ValueError("当前反馈或设备状态不满足操作条件")
+            self._intent = action
+            self._pending.clear()
+
+    def target(self, key, value):
+        with self._lock:
+            state = self.snapshot.joints[key]
+            if (self._intent is not None or self.snapshot.phase != "active" or state.target is None
+                    or not state.fresh or not isfinite(value) or not state.bounds[0] <= value <= state.bounds[1]):
+                raise ValueError("目标超出有效关节限位，或当前轴无法运动")
+            self._pending[key] = value
+
+    def _snapshot(self, sample, identity, now):
+        matching = self.device is not None and identity == self.device
+        timed = matching and sample is not None and sample.ages is not None
+        joints = {}
+        for key, axis in self.axes.items():
+            row = self.mapping.get(key)
+            state = feedback_axis(sample, row[0], now) if row and matching else None
+            bounds = self.bounds.get(key, (axis.minimum, axis.maximum))
+            actual = self.actual.get(key)
+            if state and actual is not None and not bounds[0] <= actual <= bounds[1]:
+                status = "越界"
+            elif state and key not in self.bounds:
+                status = "运动限位待核验"
+            elif state:
+                status = "已使能" if state.state == 1 else "已失能"
+            elif row and actual is not None:
+                status = "反馈过期或无效"
+            else:
+                status = "等待有效反馈" if row else "未安装或未标定"
+            joints[key] = JointState(actual, self.targets.get(key), bounds, state is not None,
+                                     state.state == 1 if state else None, status)
+        slots = self._slots()
+        can_enable = bool(timed and self._valid(sample, now, slots, expected=0, still=True)
+                          and self._inside() and self.phase in ("idle", "locked"))
+        can_disable = bool(self.verified_connection and (self.attempted or (timed and
+                           any(sample.valid(now, slot) and sample.states[slot].state == 1
+                               for slot in self._stop_slots())))
+                           and self.phase not in ("hold", "settle", "disable", "confirm"))
+        status = self.status
+        if self.phase == "idle":
+            if not self.device:
+                status = "缺少本臂标定"
+            elif not sample:
+                status = "等待有效反馈"
+            elif not matching:
+                status = "板卡身份与标定不符"
+            elif not timed:
+                status = "0x81 只读反馈"
+            elif self.board is None:
+                status = "Flash 限位未读到，等待重试"
+            elif not slots:
+                status = "缺少匹配且已验证的运动限位"
+            else:
+                observed = [sample.states[slot].state for slot in slots if sample.valid(now, slot)]
+                if 1 in observed:
+                    status = "检测到硬件使能，支持后可失能"
+                elif not self._valid(sample, now, slots):
+                    status = "等待全部运动轴的有效 CAN 反馈"
+                elif not self._inside():
+                    status = "实测角超出有效范围"
+                else:
+                    status = "已失能" if can_enable else "等待运动轴静止"
+        return ArmSnapshot(self.phase, status, can_enable, can_disable, MappingProxyType(joints))
+
+    def _slots(self):
+        return tuple(self.mapping[key][0] - 1 for key in self.bounds)
+
+    def _stop_slots(self):
+        # Recovery only targets explicitly mapped axes and this session's attempted axes.
+        return tuple(sorted(self.attempted or {row[0] - 1 for row in self.mapping.values()}))
+
+    @staticmethod
+    def _valid(sample, now, slots, *, expected=None, still=False):
+        if not sample or not sample.valid_group(now, slots):
+            return False
+        for slot in slots:
+            axis = feedback_axis(sample, slot + 1, now)
+            if (axis is None or (expected is not None and axis.state != expected)
+                    or (still and abs(axis.velocity_rad_s) > STILL_RAD_S)):
+                return False
+        return True
+
+    def _inside(self):
+        return all(key in self.actual and lo <= self.actual[key] <= hi for key, (lo, hi) in self.bounds.items())
+
+    def _read_limits(self, wire):
+        try:
+            self.board = wire.limits()
+        except (OSError, ValueError):
+            return
+        for key, effective in self.calibrated.items():
+            if effective is None:
+                continue
+            motor, mapping = self.mapping[key]
+            board = sorted((mapping.to_model(self.board.min_deg[motor-1]),
+                            mapping.to_model(self.board.max_deg[motor-1])))
+            lo, hi = max(board[0], effective["min"]), min(board[1], effective["max"])
+            if lo < hi:
+                self.bounds[key] = (lo, hi)
+
+    def process(self, wire, sample, identity):
+        now = monotonic()
+        if sample and sample.ages is not None:
+            self.verified_connection = bool(self.device and identity == self.device)
+        with self._lock:
+            intent, self._intent = self._intent, None
+            pending, self._pending = self._pending, {}
+        try:
+            if identity == self.device and self.device:
+                for key, (motor, mapping) in self.mapping.items():
+                    state = feedback_axis(sample, motor, now)
+                    if state:
+                        self.actual[key] = mapping.to_model(state.position_deg)
+            if (self.verified_connection and sample and self.board is None
+                    and self.phase == "idle" and now >= self._deadline):
+                self._deadline = now + 1.
+                self._read_limits(wire)
+            if intent == "disable":
+                self._start_stop(wire, now)
+            elif intent == "enable":
+                self._start_enable(sample, now)
+            if self.phase in ("enable", "enabling"):
+                self._enable(wire, sample, now)
+            elif self.phase in ("settle", "disable", "confirm"):
+                self._disable(wire, sample, now)
+            elif self.phase == "active":
+                self._move(wire, sample, now, pending)
+        except (ValueError, OSError, ArithmeticError) as exc:
+            self._fault(wire, str(exc))
+        except np.linalg.LinAlgError as exc:
+            self._fault(wire, str(exc))
+        self.snapshot = self._snapshot(sample, identity, monotonic())
+
+    def _start_enable(self, sample, now):
+        slots = self._slots()
+        if not (self.verified_connection and self._valid(sample, now, slots, expected=0, still=True)
+                and self._inside()):
+            raise ValueError("使能前要求匹配板卡、有效限位和失能静止反馈")
+        self.targets.clear()
+        self.curve = None
+        self.attempted.clear()
+        self.remaining = list(slots)
+        self._deadline = now + ENABLE_TIMEOUT
+        self.phase, self.status = "enable", "正在使能并等待轴状态确认"
+
+    def _enable(self, wire, sample, now):
+        slots = self._slots()
+        if not (now <= self._deadline and self.verified_connection
+                and self._valid(sample, now, slots, still=True) and self._inside()):
+            raise ValueError("使能中断：反馈失效、越界、仍在运动或等待超时")
+        if self.remaining:
+            slot = self.remaining.pop(0)
+            if sample.states[slot].state != 0:
+                raise ValueError("待使能轴已由其他操作使能")
+            self.attempted.add(slot)
+            wire.enable(slot, self._lock, self._ordinary_allowed)
+            self.phase = "enabling"
+        elif self._valid(sample, now, slots, expected=1, still=True):
+            self.targets = {key: self.actual[key] for key in self.bounds}
+            self.phase, self.status = "active", "使能已确认，可拖动目标滑块"
+
+    def _ordinary_allowed(self):
+        return self._intent != "disable"
+
+    def _move(self, wire, sample, now, pending):
+        slots = self._slots()
+        if not (self.verified_connection and self._valid(sample, now, slots, expected=1) and self._inside()):
+            raise ValueError("反馈失效、故障或实际角越界，已撤销目标")
+        if not pending and self.curve is None:
+            return
+        keys = tuple(self.bounds)
+        actual = np.radians([self.actual[key] for key in keys])
+        scales = np.asarray([m.direction*m.ratio for _, m in (self.mapping[key] for key in keys)])
+        if self.curve is None:
+            v = np.array([sample.states[slot].velocity_rad_s for slot in slots]) / scales
+            start = Reference(actual, v, np.zeros_like(v))
+        else:
+            start = self.curve.sample(now-self.curve_at)
+        if np.any(np.abs(start.q-actual) > FOLLOW_ERROR):
+            raise ValueError("实测角与执行参考偏差过大")
+        if pending:
+            goal = self.targets | pending
+            lower, upper = np.radians([self.bounds[key] for key in keys]).T
+            velocity = np.minimum(MODEL_SPEED, MOTOR_SPEED_MAX/abs(scales))
+            acceleration = np.minimum(MODEL_ACCEL, MOTOR_ACCEL_MAX/abs(scales))
+            self.curve = plan(start, np.radians([goal[key] for key in keys]), lower, upper,
+                              velocity, acceleration, MODEL_JERK)
+            self.targets = goal
+            self.curve_at = now
+        at = monotonic()
+        if not self._valid(sample, at, slots, expected=1):
+            raise ValueError("发送参考前反馈已过期")
+        ref = self.curve.sample(at-self.curve_at).q
+        positions = {slot: self.mapping[key][1].to_motor(degrees(q))
+                     for key, slot, q in zip(keys, slots, ref, strict=True)}
+        if any(not self.board.min_deg[slot] <= value <= self.board.max_deg[slot]
+               for slot, value in positions.items()):
+            raise ValueError("电机参考越出板载限位")
+        wire.reference(positions, self._lock, self._ordinary_allowed)
+
+    def _start_stop(self, wire, now):
+        self.targets.clear()
+        self.curve = None
+        if not self.verified_connection:
+            raise ValueError("无法确认板卡身份，未发送失能")
+        self.phase, self.status = "hold", "请求板端保持"
+        wire.hold()
+        self._hold_at = monotonic()
+        self.remaining = list(self._stop_slots())
+        self._stopping = tuple(self.remaining)
+        self._deadline = now + STOP_TIMEOUT
+        self._settled_at = None
+        self.phase, self.status = "settle", "保持已应答，等待持续静止后失能"
+
+    def _disable(self, wire, sample, now):
+        if now > self._deadline or not self.verified_connection:
+            raise ValueError("失能结果未确认，请保持支撑并核对台架")
+        if not self._valid(sample, now, self._stopping, still=True) or sample.at < self._hold_at:
+            self._settled_at = None
+            if self.phase != "settle":
+                raise ValueError("失能过程中静止反馈失效，剩余轴未发送失能")
+            return
+        if self.phase == "settle":
+            if self._settled_at is None:
+                self._settled_at = now
+            if now-self._settled_at < STILL_TIME:
+                return
+            self.phase, self.status = "disable", "正在失能，等待轴状态确认"
+        if self.remaining:
+            slot = self.remaining.pop(0)
+            if sample.states[slot].state != 0:
+                wire.disable(slot)
+        else:
+            self.phase = "confirm"
+            if all(sample.states[slot].state == 0 for slot in self._stopping):
+                self.attempted.clear()
+                self.phase, self.status = "idle", "失能已确认"
+
+    def _fault(self, wire, reason):
+        self.targets.clear()
+        self.curve = None
+        self.phase, self.status = "locked", reason
+        if self.attempted and self.verified_connection:
+            try:
+                wire.hold()
+            except OSError:
+                self.status += " · 保持未确认，等待板端租约"
+
+    def release(self, wire):
+        if self.attempted and self.verified_connection:
+            try:
+                wire.hold()
+            except OSError:
+                pass

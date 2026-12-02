@@ -7,6 +7,14 @@
 !/*.bat
 !/ttt/
 !/converter/
+!/control2/
+/control2/*
+!/control2/*.py
+!/control2/*.bat
+!/control2/README.md
+!/control2/tests/
+/control2/tests/*
+!/control2/tests/*.py
 /ttt/*
 !/ttt/*.py
 !/ttt/*.bat

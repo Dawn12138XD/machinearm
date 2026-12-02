@@ -21,10 +21,12 @@ echo [3] 双目识别 - 打开仿真双目页面和左右 RGB，框选同一目标
 echo [4] 实机逐关节控制与标定 - 选单臂或双臂，打开硬件连接页
 echo [5] 独立强化学习训练 - 打开训练、评估与导出工具
 echo [6] 控制平台总览 - 打开纯仿真、关节控制与监测
-echo [7] 双臂姿态映射与电机限幅 - 打开只读标定界面
+echo [7] 双臂姿态映射与电机限幅 - 打开 Control2 只读标定
+echo [8] 实机关节角度控制 - 打开 Control2 关节控制
 echo [Q] 退出
-choice /c 1234567Q /n /m "选择 [1/2/3/4/5/6/7/Q]："
-if errorlevel 8 goto quit
+choice /c 12345678Q /n /m "选择 [1/2/3/4/5/6/7/8/Q]："
+if errorlevel 9 goto quit
+if errorlevel 8 goto control2_joint
 if errorlevel 7 goto calibration
 if errorlevel 6 goto overview
 if errorlevel 5 goto train
@@ -128,6 +130,10 @@ goto done
 echo 默认打开双臂夹爪模型。选臂和 COM 后点击连接，程序仅查询电机回读。
 echo 滑块调整模型预览。映射和限幅分别保存，状态与输出路径显示在界面底部。
 "%ARM_PYTHON%" -m control_arm.calibration_app %ARM_SMOKE%
+goto done
+
+:control2_joint
+call "%~dp0..\control2\start.bat" joint %ARM_SMOKE%
 goto done
 
 :direct_smoke

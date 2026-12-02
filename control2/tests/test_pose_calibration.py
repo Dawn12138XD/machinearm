@@ -1,4 +1,5 @@
 from pathlib import Path
+import sys
 import tempfile
 from time import monotonic, sleep
 import unittest
@@ -6,10 +7,12 @@ from unittest.mock import patch
 
 from PySide6 import QtWidgets as W
 
-from control_arm.calibration_app import CalibrationWindow
-from control_arm.calibration_feedback import Port
-from control_arm.pose_calibration import Axis, CalibrationFile, Mapping, MotorLimits
+from control2.calibration_app import CalibrationWindow
+from control2.h7_link import Port
+from control2.pose_calibration import Axis, CalibrationFile, Mapping, MotorLimits
 from control_arm.records import Archive
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "control-arm" / "tests"))
 from test_hardware_interop import SimulatedPort
 
 
@@ -55,7 +58,7 @@ class TestCalibrationFile(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "已绑定"):
             self.file.save("right", "limits", "L", {})
         original = self.path.read_bytes()
-        with patch("control_arm.pose_calibration.atomic_write", side_effect=PermissionError("test")):
+        with patch("control2.pose_calibration.atomic_write", side_effect=PermissionError("test")):
             with self.assertRaises(PermissionError):
                 self.file.save("left", "limits", "L", {})
         self.assertEqual(self.path.read_bytes(), original)
@@ -77,7 +80,7 @@ class TestCalibrationUI(unittest.TestCase):
         self.boards = {"COM801": SimulatedPort(42), "COM802": SimulatedPort(91)}
         self.boards["COM802"].reply_uid = False
         self.addCleanup(patch.stopall)
-        patch("control_arm.calibration_app.ports", return_value=[
+        patch("control2.calibration_app.ports", return_value=[
             Port(name, "test H7", f"usb:{name}", True) for name in self.boards]).start()
         patch("serial.Serial", side_effect=lambda **opts: self.boards[opts["port"]]).start()
         self.window = CalibrationWindow(self.archive, "dual")
