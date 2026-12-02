@@ -422,3 +422,19 @@ class TestJointControl(unittest.TestCase):
         self.assertEqual(snapshot[self.LEFT].target, 6.)
         self.assertEqual(snapshot[other].target, 5.)
         self.assertTrue(snapshot[other].commanded)
+
+    def test_disable_succeeds_for_online_axes_when_one_axis_loses_feedback(self):
+        board = self.original_h7()
+        file = self.win.file
+        other = "left_joint2"
+        file.save("left", "mapping", "usb:COM801", file.arms["left"]["mapping"][2] |
+                  {other: (2, Mapping(0., 0., 1, verified=True))})
+        board.enabled[1] = 1
+        board.enabled[2] = 1
+        self.connect(1)
+        self.wait(self.win.disable_button.isEnabled)
+        board.enabled[2] = 15  # Simulate motor ID 3 CAN offline.
+        with patch.object(W.QMessageBox, "question", return_value=W.QMessageBox.StandardButton.Yes):
+            self.win.disable_button.click()
+        self.wait(lambda: self.win.state("left").phase == "idle" and not board.enabled[1])
+        self.assertIn("以下轴无有效 CAN 反馈：ID 3", self.win.state("left").status)

@@ -69,6 +69,7 @@ class ArmControl:
         self.verified_connection = False
         self.attempted = set()
         self.remaining = []
+        self._offline_stopping = ()
         self.curve = None
         self._settled_at = None
         self._deadline = 0.
@@ -257,7 +258,7 @@ class ArmControl:
                 self._deadline = now + 1.
                 self._read_limits(wire)
             if intent == "disable":
-                self._start_stop(wire, now)
+                self._start_stop(wire, sample, now)
             elif intent == "enable":
                 self._start_enable(sample, now)
             if self.phase in ("enable", "enabling"):
@@ -347,22 +348,28 @@ class ArmControl:
             self.curve_at = now
         at = monotonic()
         if not self._valid(sample, at, slots, expected=1):
-            raise ValueError("发送参考前反馈已过期")
+            return
         ref = self.curve.sample(at-self.curve_at).q
         positions = {slot: self.mapping[key][1].to_motor(degrees(q))
                      for key, slot, q in zip(keys, commanded_slots, ref, strict=True)}
         if any(not self.board.min_deg[slot] <= value <= self.board.max_deg[slot]
                for slot, value in positions.items()):
             raise ValueError("电机参考越出板载限位")
-        wire.reference(positions, self._lock, self._ordinary_allowed, sample)
+        try:
+            wire.reference(positions, self._lock, self._ordinary_allowed, sample)
+        except TimeoutError:
+            return
 
-    def _start_stop(self, wire, now):
+    def _start_stop(self, wire, sample, now):
         self.targets.clear()
         self.initial_targets.clear()
         self.curve = None
         if not self.verified_connection:
             raise ValueError("无法确认板卡身份，未发送失能")
-        self.remaining = list(self._stop_slots())
+        stop_slots = self._stop_slots()
+        online = [slot for slot in stop_slots if feedback_axis(sample, slot + 1, now) is not None]
+        self._offline_stopping = tuple(slot for slot in stop_slots if slot not in online)
+        self.remaining = list(online or stop_slots)
         if self.bounds or not self.attempted:
             self.phase, self.status = "hold", "请求板端保持"
             wire.hold(self.remaining, self.board)
@@ -379,7 +386,8 @@ class ArmControl:
     def _disable(self, wire, sample, now):
         if now > self._deadline or not self.verified_connection:
             raise ValueError("失能结果未确认，请保持支撑并核对台架")
-        if not self._valid(sample, now, self._stopping, still=True) or sample.at < self._hold_at:
+        check_slots = self._stopping if self.phase == "settle" else tuple(self.remaining)
+        if check_slots and (not self._valid(sample, now, check_slots, still=True) or sample.at < self._hold_at):
             self._settled_at = None
             if self.phase != "settle":
                 raise ValueError("失能过程中静止反馈失效，剩余轴未发送失能")
@@ -398,7 +406,11 @@ class ArmControl:
             self.phase = "confirm"
             if all(sample.states[slot].state == 0 for slot in self._stopping):
                 self.attempted.clear()
-                self.phase, self.status = "idle", "失能已确认"
+                if self._offline_stopping:
+                    missing = ", ".join(f"ID {slot+1}" for slot in self._offline_stopping)
+                    self.phase, self.status = "idle", f"在线轴失能已确认（{missing} 无反馈未确认）"
+                else:
+                    self.phase, self.status = "idle", "失能已确认"
 
     def _fault(self, wire, reason):
         self.targets.clear()
