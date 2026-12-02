@@ -7,7 +7,8 @@ reply. Legacy 0x81 reports feed display only, using host age and CAN-offline sta
 Defaults: ACK_WAIT=.14 s, CAN_AGE_MAX=.15 s, MAX_AGE=.20 s, MAX_SKEW=.08 s,
 LEGACY_REPROBE=.50 s. Motor position fields cover +/-12.5 rad in degrees.
 Flash writes allow 3 s for erase/program. Limits use 0.1 deg in [-360, 360],
-with width > 5 deg. Hanging zero readback must match live angles within 2 deg.
+with width > 5 deg. Flash zero offsets can reach +/-720 deg. Hanging zero
+readback must match live angles within 2 deg.
 """
 from dataclasses import dataclass
 from math import degrees, floor, isfinite
@@ -30,6 +31,7 @@ HANGING_TOLERANCE_DEG = 2.
 CAN_AGE_MAX, MAX_AGE, MAX_SKEW = .15, .20, .08
 LEGACY_REPROBE = .50
 MOTOR_POSITION_MAX = degrees(12.5)
+FLASH_ZERO_MAX_DEG = 720.
 CAN_OFFLINE = 0x0F
 NONCE_SIZE = 4
 STATE_SIZE = STATE_RECORD.size * JOINT_COUNT
@@ -49,6 +51,7 @@ class BoardCalibration:
     zero_deg: tuple
     min_deg: tuple
     max_deg: tuple
+    arm_side: int = 0  # 0 unset, 1 right, 2 left, 3 reserved
 
     @property
     def reference(self):
@@ -106,16 +109,16 @@ def read_board_calibration(link, timeout=ACK_WAIT):
     while (remaining := deadline-monotonic()) > 0:
         cmd, body = link.read_frame(timeout=remaining)
         if cmd == CALIBRATION_STATE and len(body) == CALIBRATION_RECORD.size:
-            calibrated, *fields = CALIBRATION_RECORD.unpack(body)
+            status, *fields = CALIBRATION_RECORD.unpack(body)
             direction, zero = tuple(fields[:7]), tuple(fields[7:14])
             low, high = (tuple(n / 10 for n in fields[start:start+7]) for start in (14, 21))
-            if (calibrated not in (0, 1) or any(d not in (-1, 1) for d in direction)
-                    or any(not isfinite(z) or abs(z) > MOTOR_POSITION_MAX for z in zero)
+            if (status & ~0x31 or any(d not in (-1, 1) for d in direction)
+                    or any(not isfinite(z) or abs(z) > FLASH_ZERO_MAX_DEG for z in zero)
                     or any(a < -3600 or b > 3600 or b-a <= 50
                            for a, b in zip(fields[14:21], fields[21:], strict=True))):
                 raise ValueError("H7 Flash 标定格式或范围错误")
             link.wait_for_ack(QUERY_CALIBRATION, max(0, deadline-monotonic()))
-            return BoardCalibration(bool(calibrated), direction, zero, low, high)
+            return BoardCalibration(bool(status & 1), direction, zero, low, high, (status >> 4) & 3)
     raise TimeoutError("未收到 H7 Flash 标定")
 
 

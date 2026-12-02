@@ -1,3 +1,5 @@
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from math import degrees
 from pathlib import Path
 from struct import pack, unpack
@@ -12,6 +14,7 @@ from control2.h7_link import Port
 from control2.joint_app import JointWindow
 from control2.pose_calibration import Mapping, MotorLimits
 from control2.scene_view import load_scene
+from control_arm.backend.dm_motor_serial.__main__ import main as probe
 from control_arm.records import Archive
 from test_pose_calibration import SimulatedPort
 
@@ -35,12 +38,15 @@ class OriginalH7Port(SimulatedPort):
         self.drop_enable_ack = False
 
     def write(self, data):
+        if data == self.frame(0x02, b""):
+            self.sent.append((0x02, b""))
+            self.rx.extend(self.frame(0x82, b"\x02\x01"))
+            return len(data)
         count = super().write(data)
         cmd, payload = self.sent[-1]
         if cmd == 0x01:
             slot, = payload
-            assert 0 <= slot < 7
-            result = int(self.reject == cmd)
+            result = int(slot >= 7 or self.reject == cmd)
             if not result and self.change_enable_state:
                 self.enabled[slot] = 1
             # An unrelated ACK must never satisfy this enable transaction.
@@ -49,8 +55,35 @@ class OriginalH7Port(SimulatedPort):
                 self.rx.extend(self.frame(0x82, bytes([cmd, result])))
         elif cmd == 0x10:
             slot, _ = unpack("<Bf", payload)
-            self.rx.extend(self.frame(0x82, bytes([cmd, int(not self.enabled[slot])])))
+            self.rx.extend(self.frame(0x82, bytes([cmd, int(not (slot < 7 and self.enabled[slot]))])))
         return count
+
+
+class TestH7CommandProbe(unittest.TestCase):
+    def probe(self, board):
+        stdout, stderr = StringIO(), StringIO()
+        with patch("serial.Serial", return_value=board), redirect_stdout(stdout), redirect_stderr(stderr):
+            result = probe(["COM801", "--verify-command-ack"])
+        self.assertTrue(board.closed)
+        return result, stdout.getvalue(), stderr.getvalue()
+
+    def test_current_firmware_flash_and_non_actuating_command_acks(self):
+        board = OriginalH7Port()
+        board.flash = bytes([0x21]) + board.flash[1:]
+        result, output, error = self.probe(board)
+        self.assertEqual(result, 0, error)
+        self.assertIn("Flash 臂侧标志 · 左臂", output)
+        self.assertEqual([frame for frame in board.sent if frame[0] in (0x01, 0x10, 0x02)],
+                         [(0x01, b"\x07"), (0x10, pack("<Bf", 7, 0.)), (0x02, b"")])
+        self.assertEqual(board.enabled, [0] * 7)
+
+    def test_command_ack_probe_rejects_enabled_board(self):
+        board = OriginalH7Port()
+        board.enabled[2] = 1
+        result, _, error = self.probe(board)
+        self.assertEqual(result, 1)
+        self.assertIn("要求七轴均在线并处于失能状态", error)
+        self.assertLessEqual({cmd for cmd, _ in board.sent}, {0xF0, 0x32, 0x30})
 
 
 class TestJointControl(unittest.TestCase):
@@ -178,15 +211,25 @@ class TestJointControl(unittest.TestCase):
         self.boards["COM801"].reply_uid = False
         self.boards["COM801"].position[0] = 4.
         self.connect(1)
-        self.wait(lambda: self.win.rows[self.LEFT].target_text.text() == "4.000° · 跟随")
+        self.wait(lambda: "Flash 限位已读" in self.win.enable_status.text()
+                  and self.win.rows[self.LEFT].target_text.text() == "4.000° · 跟随")
         self.assertFalse(self.win.enable_button.isEnabled())
         self.assertIn("0x81", self.win.enable_status.text())
         self.assertIn("映射验证", self.win.enable_status.text())
+        self.assertIn("绑定了不同板卡", self.win.enable_status.text())
+        self.assertEqual(self.commands(), [])
+        self.win.connect_button.click()
+        self.win.file.save("left", "limits", "usb:COM801", {})
+        self.connect(1)
+        self.wait(lambda: "Flash 限位已读" in self.win.enable_status.text()
+                  and "未保存上位机限幅" in self.win.enable_status.text())
+        self.assertFalse(self.win.enable_button.isEnabled())
         self.assertIn("安全余量", self.win.enable_status.text())
         self.assertEqual(self.commands(), [])
 
     def test_original_h7_enable_position_hold_and_disable(self):
         board = self.original_h7()
+        board.flash = bytes([0x21]) + board.flash[1:]
         self.connect(1)
         self.enable()
         motion = [(cmd, payload) for cmd, payload in board.sent if cmd not in self.QUERY]

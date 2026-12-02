@@ -53,12 +53,15 @@ class ArmControl:
         self.mapping = section[2] if section else {}
         self.axes = calibration.axes[group]
         limits = calibration.arms[group]["limits"]
+        self.limits_device = limits[0] if limits else None
+        self.has_local_limits = bool(limits and limits[2])
         self.calibrated = {
             key: calibration.get_joint_limits(group, key, device_id=self.device)["effective_control_limits"]
             for key in self.mapping} if limits and limits[0] == self.device else {}
         self.bounds = {}
         self.actual, self.targets = {}, {}
         self.board = None
+        self.board_error = None
         self.phase, self.status = "idle", "等待反馈"
         self.verified_connection = False
         self.attempted = set()
@@ -121,7 +124,9 @@ class ArmControl:
             status = blockers[0] if blockers else "已失能 · 可使能"
         hint = ("；".join(blockers) or "校验通过，可使能当前臂") if self.phase in ("idle", "locked") else status
         protocol = "H7 原版 0x81 · " if sample and sample.ages is None else ""
-        return ArmSnapshot(self.phase, status, can_enable, can_disable, MappingProxyType(joints), protocol + hint)
+        flash = "Flash 限位已读 · " if matching and self.board is not None else ""
+        return ArmSnapshot(self.phase, status, can_enable, can_disable, MappingProxyType(joints),
+                           protocol + flash + hint)
 
     def _enable_blockers(self, sample, matching, now):
         reasons = []
@@ -134,13 +139,20 @@ class ArmControl:
         elif sample is not None and not matching:
             reasons.append("板卡身份与标定不符，请核对所选臂和 COM，或重新绑定后重连")
         if self.mapping and not any(self.calibrated.values()):
-            if not any(ref.verified for _, ref in self.mapping.values()):
-                reasons.append("请先完成并确认映射验证")
-            reasons.append("请为运动轴保存匹配的上下限和安全余量")
+            unverified = [str(motor) for motor, ref in self.mapping.values() if not ref.verified]
+            if unverified:
+                reasons.append(f"请先完成并确认映射验证（电机 ID {', '.join(unverified)}）")
+            if self.limits_device is None or (self.limits_device == self.device and not self.has_local_limits):
+                reasons.append("当前场景和臂未保存上位机限幅，请到 Control2 标定页保存上下限和安全余量")
+            elif self.limits_device != self.device:
+                reasons.append("上位机限幅和姿态映射绑定了不同板卡，请在 Control2 标定页核对")
+            else:
+                reasons.append("请核对上位机限幅的电机 ID、上下限、安全余量及参考姿态")
         if sample is None or not matching:
             return reasons
         if self.board is None:
-            reasons.append("尚未读到 Flash 软限位，程序会重试")
+            reasons.append(f"Flash 软限位读取失败，程序会重试（{self.board_error}）" if self.board_error else
+                           "尚未读到 Flash 软限位，程序会重试")
             return reasons
         slots = self._slots()
         if not slots:
@@ -181,8 +193,10 @@ class ArmControl:
     def _read_limits(self, wire):
         try:
             self.board = wire.limits()
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            self.board_error = str(exc)
             return
+        self.board_error = None
         for key, effective in self.calibrated.items():
             if effective is None:
                 continue
@@ -251,7 +265,10 @@ class ArmControl:
             if sample.states[slot].state != 0:
                 raise ValueError("待使能轴已由其他操作使能")
             self.attempted.add(slot)
-            wire.enable(slot, self._lock, self._ordinary_allowed)
+            try:
+                wire.enable(slot, self._lock, self._ordinary_allowed)
+            except OSError as exc:
+                raise OSError(f"电机 ID {slot+1} · {exc}") from exc
             self.phase = "enabling"
         elif self._valid(sample, now, slots, expected=1, still=True):
             self.phase, self.status = "active", "使能已确认，可拖动目标滑块"
