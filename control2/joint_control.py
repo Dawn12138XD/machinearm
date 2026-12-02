@@ -1,6 +1,7 @@
-"""joint_app.py targets + pose_calibration.py + h7_link.py feedback
-    -> ArmControl interlocks -> control_arm/trajectory.py quintic -> h7_link.py
-    -> model-coordinate JointSnapshot for the actual sliders and viewport.
+"""joint_app.py enable + pose_calibration.py axis IDs + h7_link.py feedback
+    -> ArmControl board checks -> h7_link.py enable -> enabled_only / active.
+joint_app.py targets + pose_calibration.py motion bounds -> active only
+    -> control_arm/trajectory.py quintic -> h7_link.py -> feedback / ArmSnapshot.
 
 ArmControl is owned by the H7 polling thread. The UI posts the newest value per
 axis or an interlock request and reads immutable snapshots.
@@ -41,6 +42,7 @@ class ArmSnapshot:
     status: str
     can_enable: bool
     can_disable: bool
+    position_ready: bool
     joints: object
     enable_hint: str
 
@@ -59,6 +61,7 @@ class ArmControl:
             key: calibration.get_joint_limits(group, key, device_id=self.device)["effective_control_limits"]
             for key in self.mapping} if limits and limits[0] == self.device else {}
         self.bounds = {}
+        self.effective_keys = set()
         self.actual, self.targets = {}, {}
         self.board = None
         self.board_error = None
@@ -99,10 +102,10 @@ class ArmControl:
             state = feedback_axis(sample, row[0], now) if row and matching else None
             bounds = self.bounds.get(key, (axis.minimum, axis.maximum))
             actual = self.actual.get(key)
-            if state and actual is not None and not bounds[0] <= actual <= bounds[1]:
+            if state and key in self.bounds and actual is not None and not bounds[0] <= actual <= bounds[1]:
                 status = "越界"
             elif state and key not in self.bounds:
-                status = "运动限位待核验"
+                status = "已使能 · 目标锁定" if state.state == 1 else "已失能 · 目标锁定"
             elif state:
                 status = "已使能" if state.state == 1 else "已失能"
             elif row and actual is not None:
@@ -120,13 +123,37 @@ class ArmControl:
                            (can_check_stop and any(j.enabled for j in joints.values())))
                            and self.phase not in ("hold", "settle", "disable", "confirm"))
         status = self.status
+        all_effective = bool(self.bounds) and len(self.effective_keys) == len(self.bounds)
+        if all_effective:
+            ready_status = "校验通过，可使能当前臂"
+        elif self.bounds:
+            ready_status = "校验通过，可使能并拖动目标滑块（未标定限幅按 Flash ∩ 模型限位）"
+        else:
+            ready_status = "校验通过，可仅使能 · 目标滑块锁定"
         if self.phase == "idle":
-            status = blockers[0] if blockers else "已失能 · 可使能"
-        hint = ("；".join(blockers) or "校验通过，可使能当前臂") if self.phase in ("idle", "locked") else status
+            status = blockers[0] if blockers else ready_status
+        hint = ("；".join(blockers) or ready_status) if self.phase in ("idle", "locked") else status
+        if matching and self.board is not None and self.mapping and not all_effective:
+            hint += " · " + self._position_blocker()
         protocol = "H7 原版 0x81 · " if sample and sample.ages is None else ""
         flash = "Flash 限位已读 · " if matching and self.board is not None else ""
-        return ArmSnapshot(self.phase, status, can_enable, can_disable, MappingProxyType(joints),
+        return ArmSnapshot(self.phase, status, can_enable, can_disable, bool(self.bounds), MappingProxyType(joints),
                            protocol + flash + hint)
+
+    def _position_blocker(self):
+        if any(self.calibrated.values()) and not self.bounds:
+            return "位置控制需要与 Flash 相交的有效限位"
+        unverified = [str(motor) for motor, ref in self.mapping.values() if not ref.verified]
+        reasons = []
+        if unverified:
+            reasons.append(f"请先确认映射验证（电机 ID {', '.join(unverified)}）")
+        if self.limits_device is None or (self.limits_device == self.device and not self.has_local_limits):
+            reasons.append("未保存上位机限幅，请保存上下限和安全余量")
+        elif self.limits_device != self.device:
+            reasons.append("上位机限幅和姿态映射绑定了不同板卡")
+        else:
+            reasons.append("请核对上位机限幅的电机 ID、上下限、安全余量及参考姿态")
+        return "上位机限幅未标定 · " + "；".join(reasons)
 
     def _enable_blockers(self, sample, matching, now):
         reasons = []
@@ -138,39 +165,31 @@ class ArmControl:
             reasons.append("当前臂没有姿态映射，请先在标定页保存")
         elif sample is not None and not matching:
             reasons.append("板卡身份与标定不符，请核对所选臂和 COM，或重新绑定后重连")
-        if self.mapping and not any(self.calibrated.values()):
-            unverified = [str(motor) for motor, ref in self.mapping.values() if not ref.verified]
-            if unverified:
-                reasons.append(f"请先完成并确认映射验证（电机 ID {', '.join(unverified)}）")
-            if self.limits_device is None or (self.limits_device == self.device and not self.has_local_limits):
-                reasons.append("当前场景和臂未保存上位机限幅，请到 Control2 标定页保存上下限和安全余量")
-            elif self.limits_device != self.device:
-                reasons.append("上位机限幅和姿态映射绑定了不同板卡，请在 Control2 标定页核对")
-            else:
-                reasons.append("请核对上位机限幅的电机 ID、上下限、安全余量及参考姿态")
         if sample is None or not matching:
             return reasons
         if self.board is None:
             reasons.append(f"Flash 软限位读取失败，程序会重试（{self.board_error}）" if self.board_error else
                            "尚未读到 Flash 软限位，程序会重试")
             return reasons
-        slots = self._slots()
-        if not slots:
-            if any(self.calibrated.values()):
-                reasons.append("标定有效限位与板端软限位没有可用交集")
-        elif not self._valid(sample, now, slots):
+        slots = self._enable_slots()
+        if not self._valid(sample, now, slots):
             invalid = [f"ID {slot+1}" for slot in slots if feedback_axis(sample, slot+1, now) is None]
-            reasons.append(f"以下运动轴无有效 CAN 反馈：{', '.join(invalid)}" if invalid else "运动轴的 CAN 回读时间差过大")
+            reasons.append(f"以下轴无有效 CAN 反馈：{', '.join(invalid)}" if invalid else "各轴的 CAN 回读时间差过大")
         elif any(sample.states[slot].state == 1 for slot in slots):
             reasons.append("检测到硬件已使能。支撑实体后可先执行「保持后失能」")
+        elif not self._inside_board(sample, slots):
+            reasons.append("实测电机角超出板端 Flash 软限位")
         elif not self._inside():
             reasons.append("实测角超出有效范围，请核对当前位置和标定")
         elif not self._valid(sample, now, slots, still=True):
-            reasons.append("等待运动轴静止")
+            reasons.append("等待所选轴静止")
         return reasons
 
     def _slots(self):
         return tuple(self.mapping[key][0] - 1 for key in self.bounds)
+
+    def _enable_slots(self):
+        return self._slots() or tuple(motor - 1 for motor, _ in self.mapping.values())
 
     def _stop_slots(self):
         # Recovery only targets explicitly mapped axes and this session's attempted axes.
@@ -190,6 +209,11 @@ class ArmControl:
     def _inside(self):
         return all(key in self.actual and lo <= self.actual[key] <= hi for key, (lo, hi) in self.bounds.items())
 
+    def _inside_board(self, sample, slots):
+        return self.board is not None and all(
+            self.board.min_deg[slot] <= sample.states[slot].position_deg <= self.board.max_deg[slot]
+            for slot in slots)
+
     def _read_limits(self, wire):
         try:
             self.board = wire.limits()
@@ -197,13 +221,19 @@ class ArmControl:
             self.board_error = str(exc)
             return
         self.board_error = None
-        for key, effective in self.calibrated.items():
-            if effective is None:
-                continue
-            motor, mapping = self.mapping[key]
+        self.effective_keys = set()
+        for key, (motor, mapping) in self.mapping.items():
+            axis = self.axes[key]
             board = sorted((mapping.to_model(self.board.min_deg[motor-1]),
                             mapping.to_model(self.board.max_deg[motor-1])))
-            lo, hi = max(board[0], effective["min"]), min(board[1], effective["max"])
+            effective = self.calibrated.get(key)
+            if effective is not None:
+                lo, hi = max(board[0], effective["min"]), min(board[1], effective["max"])
+                if lo < hi:
+                    self.bounds[key] = (lo, hi)
+                    self.effective_keys.add(key)
+                    continue
+            lo, hi = max(axis.minimum, board[0]), min(axis.maximum, board[1])
             if lo < hi:
                 self.bounds[key] = (lo, hi)
 
@@ -235,6 +265,11 @@ class ArmControl:
                 self._disable(wire, sample, now)
             elif self.phase == "active":
                 self._move(wire, sample, now, pending)
+            elif self.phase == "enabled_only":
+                slots = tuple(self.attempted)
+                if not (self.verified_connection and self._valid(sample, now, slots, expected=1)
+                        and self._inside_board(sample, slots)):
+                    raise ValueError("仅使能状态失去确认：反馈失效、轴状态异常或超出板端限位")
         except (ValueError, OSError, ArithmeticError) as exc:
             self._fault(wire, str(exc))
         except np.linalg.LinAlgError as exc:
@@ -242,10 +277,10 @@ class ArmControl:
         self.snapshot = self._snapshot(sample, identity, monotonic())
 
     def _start_enable(self, sample, now):
-        slots = self._slots()
+        slots = self._enable_slots()
         if not (self.verified_connection and self._valid(sample, now, slots, expected=0, still=True)
-                and self._inside()):
-            raise ValueError("使能前要求匹配板卡、有效限位和失能静止反馈")
+                and self._inside_board(sample, slots) and self._inside()):
+            raise ValueError("使能前要求匹配板卡、位置在允许范围内、轴失能且静止")
         self.targets.clear()
         self.curve = None
         self.attempted.clear()
@@ -254,9 +289,10 @@ class ArmControl:
         self.phase, self.status = "enable", "正在使能并等待轴状态确认"
 
     def _enable(self, wire, sample, now):
-        slots = self._slots()
+        slots = self._enable_slots()
         if not (now <= self._deadline and self.verified_connection
-                and self._valid(sample, now, slots, still=True) and self._inside()):
+                and self._valid(sample, now, slots, still=True)
+                and self._inside_board(sample, slots) and self._inside()):
             raise ValueError("使能中断：反馈失效、越界、仍在运动或等待超时")
         if self.remaining:
             if any(sample.states[slot].state != 1 for slot in self.attempted):
@@ -271,7 +307,10 @@ class ArmControl:
                 raise OSError(f"电机 ID {slot+1} · {exc}") from exc
             self.phase = "enabling"
         elif self._valid(sample, now, slots, expected=1, still=True):
-            self.phase, self.status = "active", "使能已确认，可拖动目标滑块"
+            if self.bounds:
+                self.phase, self.status = "active", "使能已确认，可拖动目标滑块"
+            else:
+                self.phase, self.status = "enabled_only", "使能已确认 · 目标滑块锁定"
 
     def _ordinary_allowed(self):
         return self._intent != "disable"
@@ -319,14 +358,19 @@ class ArmControl:
         self.curve = None
         if not self.verified_connection:
             raise ValueError("无法确认板卡身份，未发送失能")
-        self.phase, self.status = "hold", "请求板端保持"
         self.remaining = list(self._stop_slots())
-        wire.hold(self.remaining, self.board)
+        if self.bounds or not self.attempted:
+            self.phase, self.status = "hold", "请求板端保持"
+            wire.hold(self.remaining, self.board)
+            settle_status = "保持已应答，等待持续静止后失能"
+        else:
+            # The session sent enable only. Preserve the firmware's initialized goal.
+            settle_status = "仅使能 · 等待持续静止后失能"
         self._hold_at = monotonic()
         self._stopping = tuple(self.remaining)
         self._deadline = now + STOP_TIMEOUT
         self._settled_at = None
-        self.phase, self.status = "settle", "保持已应答，等待持续静止后失能"
+        self.phase, self.status = "settle", settle_status
 
     def _disable(self, wire, sample, now):
         if now > self._deadline or not self.verified_connection:
@@ -356,13 +400,15 @@ class ArmControl:
         self.targets.clear()
         self.curve = None
         self.phase, self.status = "locked", reason
-        if self.attempted and self.verified_connection:
+        if self.attempted and self.verified_connection and self.bounds:
             try:
                 wire.hold(self._stop_slots(), self.board)
             except OSError as exc:
                 self.status += " · " + self._hold_error(wire, exc)
 
     def release(self, wire):
+        if self.attempted and not self.bounds:
+            return "已停止回读，电机仍可能处于使能状态"
         if self.attempted and self.verified_connection:
             try:
                 wire.hold(self._stop_slots(), self.board)

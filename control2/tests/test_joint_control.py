@@ -201,31 +201,98 @@ class TestJointControl(unittest.TestCase):
         self.assertNotIn(0x02, self.commands())
         self.assertNotIn(0x2A, self.commands()[self.commands().index(0x2C):])
 
-    def test_wrong_board_and_unverified_legacy_mapping_block_motion(self):
+    def test_wrong_board_blocks_and_legacy_can_enable_without_local_limits(self):
         self.connect(2)
         self.wait(lambda: "身份" in self.win.state("left").status)
         self.assertFalse(self.win.enable_button.isEnabled())
         self.assertEqual(self.commands("COM802"), [])
         self.win.connect_button.click()
         self.win.file.save("left", "mapping", "usb:COM801", {self.LEFT: (1, Mapping(0., 0., 1))})
-        self.boards["COM801"].reply_uid = False
-        self.boards["COM801"].position[0] = 4.
+        board = self.boards["COM801"] = OriginalH7Port()
+        board.position[0] = 4.
         self.connect(1)
         self.wait(lambda: "Flash 限位已读" in self.win.enable_status.text()
                   and self.win.rows[self.LEFT].target_text.text() == "4.000° · 跟随")
-        self.assertFalse(self.win.enable_button.isEnabled())
+        self.assertTrue(self.win.enable_button.isEnabled())
+        self.assertFalse(self.win.rows[self.LEFT].target.isEnabled())
         self.assertIn("0x81", self.win.enable_status.text())
         self.assertIn("映射验证", self.win.enable_status.text())
         self.assertIn("绑定了不同板卡", self.win.enable_status.text())
+        self.assertIn("板端∩模型", self.win.rows[self.LEFT].bounds.text())
         self.assertEqual(self.commands(), [])
         self.win.connect_button.click()
         self.win.file.save("left", "limits", "usb:COM801", {})
         self.connect(1)
         self.wait(lambda: "Flash 限位已读" in self.win.enable_status.text()
                   and "未保存上位机限幅" in self.win.enable_status.text())
-        self.assertFalse(self.win.enable_button.isEnabled())
+        self.assertTrue(self.win.enable_button.isEnabled())
+        self.assertEqual(self.win.enable_button.text(), "使能")
         self.assertIn("安全余量", self.win.enable_status.text())
         self.assertEqual(self.commands(), [])
+        self.enable()
+        self.assertEqual(self.win.state("left").phase, "active")
+        self.assertTrue(self.win.rows[self.LEFT].target.isEnabled())
+        self.win.rows[self.LEFT].target.setValue(6000)
+        self.wait(lambda: (0x10, pack("<Bf", 0, 6.)) in board.sent)
+        with patch.object(W.QMessageBox, "question", return_value=W.QMessageBox.StandardButton.Yes):
+            self.win.disable_button.click()
+        self.wait(lambda: self.win.state("left").phase == "idle" and not board.enabled[0])
+        cmds = self.commands()
+        self.assertEqual(cmds[0], 0x01)
+        self.assertIn(0x10, cmds)
+        self.assertEqual(cmds[-1], 0x02)
+
+    def test_extended_h7_without_local_limits_keeps_flash_check_allows_slider_and_locks_on_feedback_loss(self):
+        self.win.file.save("left", "limits", "h7:0000002A", {})
+        board = self.boards["COM801"]
+        board.position[0] = 61.
+        self.connect(1)
+        self.wait(lambda: "超出板端 Flash 软限位" in self.win.enable_status.text())
+        self.assertFalse(self.win.enable_button.isEnabled())
+        self.assertEqual(self.commands(), [])
+        board.position[0] = 5.
+        self.enable()
+        self.assertEqual(self.win.state("left").phase, "active")
+        self.assertIn("板端∩模型", self.win.rows[self.LEFT].bounds.text())
+        self.win.rows[self.LEFT].target.setValue(10000)
+        self.wait(lambda: 0x2A in self.commands())
+        board.reply_feedback = False
+        self.wait(lambda: self.win.state("left").phase == "locked"
+                  and not self.win.rows[self.LEFT].target.isEnabled())
+        self.assertIn(0x2C, self.commands())
+        self.win.connect_button.click()
+        self.assertIn("保持请求已应答", self.win.notice.text())
+        self.assertTrue(board.closed)
+
+    def test_invalid_local_limits_still_allows_slider_and_valid_calibration_takes_effect_on_reconnect(self):
+        board = self.original_h7()
+        self.win.file.save("left", "limits", "usb:COM801",
+                           {self.LEFT: (3, MotorLimits(-4.001, -3.999, 1.))})
+        board.reject = 0x01
+        self.connect(1)
+        self.wait(self.win.enable_button.isEnabled)
+        self.win.enable_button.click()
+        self.wait(lambda: self.win.state("left").phase == "locked")
+        self.assertIn("拒绝 0x01", self.win.state("left").status)
+        self.assertEqual(self.commands(), [0x01])
+        board.reject = None
+        self.enable()
+        self.assertEqual(self.win.state("left").phase, "active")
+        self.assertTrue(board.enabled[2])
+        self.assertTrue(self.win.rows[self.LEFT].target.isEnabled())
+        self.assertIn("板端∩模型", self.win.rows[self.LEFT].bounds.text())
+        with patch.object(W.QMessageBox, "question", return_value=W.QMessageBox.StandardButton.Yes):
+            self.win.disable_button.click()
+        self.wait(lambda: self.win.state("left").phase == "idle" and not board.enabled[2])
+        self.win.connect_button.click()
+        self.win.file.save("left", "limits", "usb:COM801",
+                           {self.LEFT: (3, MotorLimits(-50., 50., 2.))})
+        self.connect(1)
+        self.wait(lambda: "有效限位" in self.win.rows[self.LEFT].bounds.text())
+        self.enable()
+        self.assertEqual(self.win.state("left").joints[self.LEFT].bounds, (-23., 23.))
+        with self.assertRaises(ValueError):
+            self.win.links["left"].control.target(self.LEFT, 24.)
 
     def test_original_h7_enable_position_hold_and_disable(self):
         board = self.original_h7()

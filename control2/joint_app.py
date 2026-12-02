@@ -103,7 +103,7 @@ class JointWindow(W.QMainWindow):
         editor = W.QVBoxLayout(pane)
         self.controls_title = W.QLabel(objectName="section")
         editor.addWidget(self.controls_title)
-        hint = W.QLabel("设角前，目标和实际均跟随回读。使能后拖动目标滑块，即提交该轴的手动目标。",
+        hint = W.QLabel("设角前，目标和实际均跟随回读。无有效上位机限幅时按板端 Flash 与模型行程交集限位。可编辑时拖动滑块或按方向键提交目标。",
                         wordWrap=True, objectName="hint")
         editor.addWidget(hint)
         self.scroll = W.QScrollArea(widgetResizable=True)
@@ -148,7 +148,7 @@ class JointWindow(W.QMainWindow):
                 self.arm_choice.addItem(GROUP_LABELS.get(group, group), group)
         self.arm_choice.setEnabled(len(self.links) > 1)
         self.change_arm()
-        self.notice.setText("请连接已完成映射验证和限幅标定的板卡。实机操作前确保实体有可靠支撑。")
+        self.notice.setText("请连接已完成姿态映射的板卡；未标定上位机限幅时按板端 Flash 与模型行程交集限位。实机操作前确保实体有可靠支撑。")
         self.render_key = None
 
     def change_scene(self):
@@ -255,14 +255,14 @@ class JointWindow(W.QMainWindow):
         if action == "disable":
             yes = W.QMessageBox.question(self, "确认保持后失能",
                                          f"请确认{self.arm_choice.currentText()}已可靠支撑。"
-                                         "失能后电机可能失去保持力。是否发送保持并在确认静止后失能？",
+                                         "失能后电机可能失去保持力。是否在确认静止后逐轴失能？",
                                          W.QMessageBox.StandardButton.Yes | W.QMessageBox.StandardButton.No,
                                          W.QMessageBox.StandardButton.No)
             if yes != W.QMessageBox.StandardButton.Yes:
                 return
         try:
             self.links[self.group].control.request(action)
-            self.notice.setText("已提交使能请求。" if action == "enable" else "已撤销目标并提交保持请求。")
+            self.notice.setText("已提交使能请求。" if action == "enable" else "已撤销位置目标，等待静止后失能。")
             self.refresh_status()
         except ValueError as exc:
             self.notice.setText(str(exc))
@@ -299,6 +299,7 @@ class JointWindow(W.QMainWindow):
         self.port_choice.setEnabled(entry.link is None)
         self.connect_button.setText("重连" if entry.link and entry.link.read.status.startswith("串口故障")
                                     else "断开" if entry.link else "连接")
+        self.enable_button.setText("仅使能" if entry.link and not state.position_ready else "使能")
         self.enable_button.setEnabled(state.can_enable)
         self.disable_button.setEnabled(state.can_disable)
         self.enable_status.setText(f"当前臂使能 · {state.enable_hint}")
@@ -331,8 +332,10 @@ class JointWindow(W.QMainWindow):
             row.target_text.setText(f"{target:.3f}°{suffix}" if target is not None else "—")
             row.actual_text.setText(f"{joint.actual:.3f}° · {joint.status}" if actual_known else
                                     "无 H7 反馈" if row.model_only else joint.status)
-            effective = key in entry.control.bounds
-            row.bounds.setText(f"{'有效限位' if effective else '模型行程'}  {lo:.3f}° ～ {hi:.3f}°")
+            effective = key in entry.control.effective_keys
+            limited = key in entry.control.bounds
+            label = "有效限位" if effective else "板端∩模型" if limited else "模型行程"
+            row.bounds.setText(f"{label}  {lo:.3f}° ～ {hi:.3f}°")
         any_fresh = any(j.fresh for s in snapshots.values() for j in s.joints.values())
         any_actual = any(j.actual is not None for s in snapshots.values() for j in s.joints.values())
         self.view_state.setText("真实反馈镜像" if any_fresh else
