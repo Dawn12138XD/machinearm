@@ -6,7 +6,7 @@
 
 - 在本目录执行 `powershell -ExecutionPolicy Bypass -File .\flash.ps1 -BuildOnly`。需要 STM32Cube 的 CMake、Ninja 和 Arm GCC 工具包。输出为 `build/local-flash/dm_motor_h7.elf`、HEX 和 BIN，构建失败时脚本返回非零并报告缺失工具或编译错误。[flash.ps1:1](flash.ps1#L1) · [CMakeLists.txt:1](CMakeLists.txt#L1)
 - 执行同一脚本加 `-ProbeOnly` 验证 SWD。多个探头时提供 `-StLinkSerial`。预先将目标板 `0x08000000` 起 1 MiB Flash 读到本机并复读比对。刷写使用同一脚本，默认连接方式为 `UR`，默认请求 400 kHz。可按探头能力指定 `-SwdFrequencyKHz 1000`。脚本核验目标器件 ID `0x483`、写入结果和复位；失败时查看 ST-Link、目标电源、SWDIO、SWCLK、GND、NRST 与错误输出。链接脚本为标定保留末尾 128 KiB，日常升级使用分段擦写。全片擦除会清掉 Flash 标定。[flash.ps1:15](flash.ps1#L15) · [STM32H723VGTX_FLASH.ld:9](STM32H723VGTX_FLASH.ld#L9)
-- 复位后先回到 `control-arm/`，用 t88 执行 `python -m control_arm.backend.dm_motor_serial COM11 --calibration`，将 COM11 换成板卡串口。成功时打印 PONG、`0x84`、板卡身份、七轴实际角与年龄，以及当前 Flash 零偏和限位，然后释放端口。若只收到旧版 `0x81`，工作台继续只读。若 CAN 离线或年龄过大，检查电机供电、两路 CAN 与终端匹配，等七轴均有有效反馈再使用运动入口。[__main__.py:21](../control_arm/backend/dm_motor_serial/__main__.py#L21)
+- 复位后在 `control-arm/` 用 t88 执行 `python -m control_arm.backend.dm_motor_serial COM11 --calibration`，将 COM11 换成实际串口。成功时打印 PONG、七轴实际角、Flash 零偏和限位，然后释放端口。有 `0x84` 时还显示板卡身份与 CAN 年龄。原版 `0x81` 也可配合 `0x83` 回读驱动内置 `arm4` 的三维显示。CAN 离线或年龄过大时，检查电机供电、两路 CAN 与终端匹配。[__main__.py:21](../control_arm/backend/dm_motor_serial/__main__.py#L21) · [工作台映射](../README.md#达妙-h7-板卡-flash-标定)
 
 ## 串口协议
 
@@ -16,7 +16,7 @@ USART1 使用 921600 baud、8N1、无流控，PA9 为 TX、PA10 为 RX。外接 
 
 | 命令 | 数据与行为 |
 | --- | --- |
-| `30 → 81` | 七轴传统状态，板端也每 50 ms 主动发送 `81`。 |
+| `30 → 81` | 七轴传统状态，板端每 50 ms 主动发送 `81`。状态 `0x0F` 表示 CAN 离线，原固件按 600 ms 判定。 |
 | `18 → 82` | 达妙七轴软限位写入 Flash。J1–J7 依序各传一组交错的小端 `int16` 下限、上限，单位 0.1 电机°，共 28 字节。每组须位于 ±360° 内且跨度大于 5°。工作台在 ACK 后以 `19 03` 校验全部七组。 |
 | `19 01 → 83 + 82` | 以板端当前七轴反馈记录自然下垂零偏，并执行 Flash 保存。 |
 | `19 02 → 83 + 82` | 写入七个 `int8` 极性（±1）及七个 `float32` 零偏（电机°），保存到同一 Flash 配置。 |

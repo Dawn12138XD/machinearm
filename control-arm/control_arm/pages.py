@@ -291,8 +291,8 @@ class HardwarePage(Page):
                                   button("登记当前板卡", self.register)))
         self.layout.addLayout(row(label("标定档案"), self.calib,
                                   button("加载", self.load), button("确认本次零位", self.confirm)))
-        self.layout.addLayout(row(button("导入达妙 Flash 标定", self.import_board_calibration),
-                                  label("内置 arm4 单臂 · 登记板卡后，核对下垂零位和软限位")))
+        self.save_flash = button("保存 H7 运动标定", self.import_board_calibration)
+        self.layout.addLayout(row(self.save_flash, label("内置 arm4 · 三维同步后，需要控制实体运动时使用")))
         self.axis = W.QComboBox()
         self.layout.addLayout(row(self.axis, button("使能", lambda: self.enable(True)),
                                   button("失能", lambda: self.enable(False)),
@@ -382,12 +382,19 @@ class HardwarePage(Page):
 
     def refresh(self, view, group):
         arm = view.arms[group]
-        hint = "选择 COM 和设备档案，再点击「连接并读取反馈」。"
-        if arm.identity:
+        self.save_flash.setEnabled(bool(view.scene.name == "arm4" and arm.device
+                                       and arm.board_calibration and arm.board_calibration.calibrated
+                                       and not arm.flash_busy and view.preview_group is None))
+        hint = "选择 COM 后点击「连接并读取反馈」。已标定的单臂会自动同步姿态。"
+        if arm.legacy_feedback:
+            hint = ("原版 H7：选择「新设备／只读」后重新连接。" if arm.device else
+                    "原版 H7 可查看三维姿态。下垂零位、方向与电机控制请在达妙网页操作。")
+        elif arm.identity:
             if not arm.device:
-                hint = "当前连接只读。已有档案请选择后重新连接，新设备可登记当前板卡。"
+                hint = "当前连接只读。需要运动时，请选择已有档案重新连接，或登记当前板卡。"
             elif not arm.calibration:
-                hint = "当前连接只读。选择标定版本并点击「加载」，或前往标定页。"
+                hint = ("当前连接只读。核对视口姿态和板端限位后，可保存 H7 运动标定。" if arm.flash_pose else
+                        "当前连接只读。可在标定页记录下垂零位，或加载已有标定版本。")
             elif not arm.confirmed:
                 hint = "保持实体轴静止、失能，核对后点击「确认本次零位」。"
             else:
@@ -426,7 +433,7 @@ class HardwarePage(Page):
 
     def import_board_calibration(self):
         margin, ok = W.QInputDialog.getDouble(
-            self, "导入达妙 Flash 标定",
+            self, "保存 H7 运动标定",
             "确认下垂零位与内置 arm4 一致、板端软限位适用于当前实体臂。输入每轴制动余量（°）。",
             2., .01, 180., 2)
         if ok:
@@ -448,16 +455,17 @@ class HardwarePage(Page):
 
 class CalibrationPage(Page):
     def __init__(self, window):
-        super().__init__("关节标定", "先在硬件页绑定板卡。完整标定需要已失能、受支撑的实体臂和新鲜反馈。预览只驱动三维模型。")
+        super().__init__("关节标定", "先在硬件页连接板卡。内置 arm4 优先使用下垂零位和极性校正，其他装配可用工作台手动标定。")
         self.window = window
         self.flash_panel = W.QGroupBox("达妙 H7 板卡 Flash 标定")
         flash = W.QVBoxLayout(self.flash_panel)
-        flash.addWidget(label("先读板卡。支撑实体臂，确认七轴已失能并静止。将实体臂摆到既定自然下垂姿态后，可记录零偏。"
-                              "极性及限位按选中轴修改，收到板卡回读后核对结果。"))
+        flash.addWidget(label("连接后读取 Flash 并同步内置 arm4。改零偏前，支撑实体臂，确认七轴失能静止并自然下垂。"
+                              "翻转极性后手动转动所选轴，核对三维旋转方向。"))
         self.flash_read = button("读取板卡 Flash", lambda: window.group_call("refresh_board_calibration"))
-        self.flash_capture = button("标定下垂零位", self.capture_hanging)
-        flash.addLayout(row(self.flash_read, self.flash_capture))
-        self.flash_status = label("等待连接并登记 H7 板卡")
+        self.flash_capture = button("标定下垂零位", self.capture_hanging, True)
+        self.flash_use = button("查看板卡姿态", lambda: window.group_call("use_board_pose"))
+        flash.addLayout(row(self.flash_read, self.flash_capture, self.flash_use))
+        self.flash_status = label("等待连接 H7 板卡")
         flash.addWidget(self.flash_status)
         self.flash_axis = W.QComboBox()
         self.flash_axis.addItems([f"J{i+1}" for i in range(7)])
@@ -469,23 +477,33 @@ class CalibrationPage(Page):
         self.flash_low.setAccessibleName("板端电机角下限")
         self.flash_high.setAccessibleName("板端电机角上限")
         self.flash_save = button("写入所选轴软限位", self.write_flash_limits)
+        for control in (self.flash_read, self.flash_capture, self.flash_use, self.flash_flip,
+                        self.flash_low, self.flash_high, self.flash_save):
+            control.setEnabled(False)
         flash.addLayout(row(self.flash_flip, label("下限 °"), self.flash_low, label("上限 °"),
                             self.flash_high, self.flash_save))
         flash.addWidget(label("上下限使用电机角（-360° 至 +360°，间隔大于 5°）。写入失败时先核对反馈并重新读取。"
-                              "内置 arm4 单臂可在硬件页导入板卡下垂标定，核对后确认零位。"))
+                              "需要工作台运动时，到硬件页保存 H7 运动标定并确认本次零位。"))
         self.flash_report = None
         self.flash_axis.currentIndexChanged.connect(self.show_flash_axis)
         self.layout.addWidget(self.flash_panel)
-        self.enter = button("进入标定预览", lambda: window.group_call("begin_calibration"), True)
-        self.layout.addLayout(row(self.enter, button("退出预览", lambda: window.call("finish_calibration"))))
+        self.enter = button("进入手动标定预览", lambda: window.group_call("begin_calibration"))
+        self.exit = button("退出预览", lambda: window.call("finish_calibration"))
+        self.layout.addLayout(row(self.enter, self.exit))
+        self.manual_panel = W.QWidget()
+        manual = W.QVBoxLayout(self.manual_panel)
+        manual.setContentsMargins(0, 0, 0, 0)
+        self.layout.addWidget(self.manual_panel)
+        self.manual_panel.hide()
+        self.exit.hide()
         self.preview_box = W.QGroupBox("模型专用预览 · q（°）")
         self.preview_layout = W.QGridLayout(self.preview_box)
         self.preview = []
-        self.layout.addWidget(self.preview_box)
-        self.layout.addLayout(row(button("采集第一参考姿态", lambda: window.group_call("capture_mapping", False)),
+        manual.addWidget(self.preview_box)
+        manual.addLayout(row(button("采集第一参考姿态", lambda: window.group_call("capture_mapping", False)),
                                   button("采集第二点／补齐各轴", lambda: window.group_call("capture_mapping", True))))
         self.mapping = label("等待开始标定")
-        self.layout.addWidget(self.mapping)
+        manual.addWidget(self.mapping)
         self.table = W.QTableWidget(7, 6)
         self.table.setHorizontalHeaderLabels(["电机轴", "反馈 °", "方向 ±1", "倍率", "电机下限 °", "电机上限 °"])
         self.table.horizontalHeader().setSectionResizeMode(W.QHeaderView.ResizeMode.Stretch)
@@ -499,16 +517,16 @@ class CalibrationPage(Page):
                 box = W.QLineEdit(value)
                 self.table.setCellWidget(i, k+2, box)
                 self.edits[i].append(box)
-        self.layout.addWidget(self.table)
-        self.layout.addLayout(row(button("采集所选轴下限", lambda: self.capture_limit(2)),
+        manual.addWidget(self.table)
+        manual.addLayout(row(button("采集所选轴下限", lambda: self.capture_limit(2)),
                                   button("采集所选轴上限", lambda: self.capture_limit(3)),
                                   button("载入旧限位与倍率", self.seed_legacy)))
         self.margin = W.QLineEdit()
         self.margin.setPlaceholderText("填写一项或七项，如按轴填写时用逗号分隔")
         self.use_measured = W.QCheckBox("采用两点实测方向和倍率")
-        self.layout.addLayout(row(label("关节制动余量 °"), self.margin))
-        self.layout.addWidget(self.use_measured)
-        self.layout.addLayout(row(button("保存完整标定", self.save, True),
+        manual.addLayout(row(label("关节制动余量 °"), self.margin))
+        manual.addWidget(self.use_measured)
+        manual.addLayout(row(button("保存完整标定", self.save, True),
                                   button("一键更新软件零位", self.fast)))
         self.finish()
         self.was_preview = False
@@ -544,20 +562,33 @@ class CalibrationPage(Page):
     def refresh(self, view, group):
         arm = view.arms[group]
         active = view.preview_group == group
-        ready = view.mode == "hardware" and arm.device and arm.identity and view.preview_group is None
+        connected = view.mode == "hardware" and (arm.identity or arm.legacy_feedback)
+        ready = connected and arm.device and arm.identity and view.preview_group is None
         board = self.flash_report if arm.flash_busy else arm.board_calibration
         if self.flash_report != board:
             self.flash_report = board
             self.show_flash_axis()
         editable = bool(ready and board and not arm.flash_busy)
-        self.flash_read.setEnabled(bool(ready and not arm.flash_busy))
+        self.flash_read.setEnabled(bool(connected and view.preview_group is None and not arm.flash_busy))
+        self.flash_use.setEnabled(bool(view.scene.name == "arm4" and arm.calibration and not arm.calibration.board_reference
+                                       and ready and board and board.calibrated and not arm.flash_busy))
         self.flash_capture.setEnabled(editable)
         self.flash_flip.setEnabled(editable and board.calibrated)
         for control in (self.flash_low, self.flash_high, self.flash_save):
             control.setEnabled(editable)
         flash_state = ("已标定" if board.calibrated else "板卡尚未标定") if board else "等待板卡 Flash 回读"
-        self.flash_status.setText(f"板卡 {arm.identity or '—'} · {flash_state}\n{arm.status}")
-        self.enter.setEnabled(view.mode == "hardware" and not active and not arm.flash_busy)
+        source = ("已保存的 H7 运动标定" if arm.calibration.board_reference else "手动标定档案") if arm.calibration else (
+            "板卡 Flash 实时映射" if arm.flash_pose else "等待姿态映射")
+        hint = ("原版 H7 使用达妙网页修改 Flash。" if arm.legacy_feedback else
+                "登记当前板卡后可写入 Flash。" if connected and not arm.device else "")
+        self.flash_status.setText(f"板卡 {arm.identity or '—'} · {flash_state} · {source}\n{arm.status}"
+                                  + (f"\n{hint}" if hint else ""))
+        self.flash_panel.setVisible(not active)
+        self.manual_panel.setVisible(active)
+        self.enter.setVisible(not active)
+        self.exit.setVisible(active)
+        self.enter.setEnabled(bool(ready and not arm.flash_busy))
+        self.exit.setEnabled(active)
         self.preview_box.setEnabled(active)
         if active and not self.was_preview:
             for (widget, slider), joint in zip(self.preview, view.scene.axes[group]):

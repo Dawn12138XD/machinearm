@@ -30,9 +30,9 @@
 
 工作台的界面、算法、状态与执行文件按功能列在 [Control Arm 数据流与实现](control-arm/README.md#数据流与实现)。鼠标按键、PSO 开始及双目框选顺序见 [PSO 目标球与双目框选](control-arm/README.md#pso-目标球与双目框选)。
 
-从 `control-arm/start.bat` 选 **4 → 1** 进入 `arm4` 单臂实机，可使用 COM11 的现有设备及标定档案。选 **4 → 2** 或 **1 → 3** 进入 `arm4_final_gripper` 双臂实机。硬件页按场景和操作臂筛选档案。连接后加载标定，核对本次零位并使能所需轴，再从关节页提交角度或在空间页启动 PSO。双臂视口一直显示两条臂，并逐臂标注姿态同步状态。双臂运动需要两侧新鲜反馈。菜单 **1 → 2** 查询七轴原始电机角并释放串口。新固件保留达妙网页的原协议，通过带时标状态、轴掩码位置参考和租约支持工作台运动。[control-arm/start.bat:90](control-arm/start.bat#L90) · [实机操作说明](control-arm/README.md#实机连接标定与存零) · [固件协议](control-arm/firmware/README.md#串口协议)
+从 `control-arm/start.bat` 选 **4 → 1** 进入 `arm4` 单臂实机。在硬件页选实际 COM 并连接。原版 H7 的 `0x81` 反馈支持查看原始角与三维姿态。带身份和 CAN 年龄的 `0x84` 支持工作台运动。需要运动时，连接并核验设备档案，加载已有标定或保存 H7 运动标定，再确认零位、使能所需轴并提交目标。选 **4 → 2** 或 **1 → 3** 进入 `arm4_final_gripper` 双臂实机，分别加载两臂标定，双臂运动使用两侧新鲜反馈。[control-arm/start.bat:90](control-arm/start.bat#L90) · [实机操作说明](control-arm/README.md#实机连接标定与存零) · [固件协议](control-arm/firmware/README.md#串口协议)
 
-在「标定 → 达妙 H7 板卡 Flash 标定」操作下垂零位、极性和逐轴软限位。工作台直接调用 `dm-motor-h7` 的原固件命令，收到应答并回读匹配后才显示写入结果。板卡需提供带身份和 CAN 年龄的 `0x84` 反馈，写入需七轴静止失能。内置 `arm4` 可在硬件页导入 Flash 标定。[H7 操作](control-arm/README.md#达妙-h7-板卡-flash-标定) · [H7 数据流](control-arm/README.md#数据流与实现)
+在「标定 → 达妙 H7 板卡 Flash 标定」查看当前下垂零偏、极性和逐轴软限位。使用 `0x84` 的板卡可在登记后从工作台写入标定，等待 ACK 和匹配回读，确认三维模型已更新。原版 H7 继续由达妙网页写入，关闭网页串口后在工作台重新连接读取。[H7 操作](control-arm/README.md#达妙-h7-板卡-flash-标定) · [H7 数据流](control-arm/README.md#数据流与实现)
 
 单臂实机加载现有标定并同步姿态后，进入「空间 → PSO → 手动 XYZ／目标球」。拖动蓝球会同步更新 XYZ。确认零位、使能所需轴并点「开始跟踪」后，继续拖球可在线更新实体臂的目标。反馈过期时停止跟踪，恢复同步后需重新开始。[单臂实机拖球](control-arm/README.md#pso-目标球与双目框选) · [control-arm/control_arm/runtime.py:751](control-arm/control_arm/runtime.py#L751)
 
@@ -102,7 +102,9 @@ $$\Delta d = \| x_{\text{EE}} - x_{\text{target}} \|_2 = \sqrt{(x_7 - x_{\text{t
 
 ## 4. 机器人动力学、运动学与控制算法（核心专章）
 
-达妙 Flash 导入以板卡下垂零偏 $m_0$ 和极性 $s$ 为参考，使用 `arm4` 的 CAD 下垂角 $q_0$ 和倍率 $r=1$。对每轴，先按 $q=q_0+(m-m_0)/(sr)$ 换算并排序电机角端点，得到关节行程 $[q_{\min},q_{\max}]$。电机角端点取该板卡当前 Flash 限位，手动档案则先取档案电机行程与板端限位的交集。有效关节角区间为 $[q_{\min}+\delta,q_{\max}-\delta]\cap[q_{\mathrm{MJCF,min}},q_{\mathrm{MJCF,max}}]$，其中 $\delta$ 为关节制动余量。关节控制、PSO 和串口编码共用这个范围。[control-arm/control_arm/hardware.py:63](control-arm/control_arm/hardware.py#L63) · [control-arm/control_arm/runtime.py:246](control-arm/control_arm/runtime.py#L246)
+达妙 Flash 映射直接使用板卡下垂零偏 $m_0$ 和极性 $s$，`arm4` 的参考角 $q_0=(-69,-88,0,0,0,0,0)^\circ$，倍率 $r=1$。实时角和运动档案都按 $q=q_0+(m-m_0)/(sr)$ 换算。运动时对换算后的电机角端点排序，得到关节行程 $[q_{\min},q_{\max}]$。电机角端点取该板卡当前 Flash 限位，手动档案取实测电机行程与板端限位的交集。关节控制、PSO 和串口编码使用区间 $[q_{\min}+\delta,q_{\max}-\delta]\cap[q_{\mathrm{MJCF,min}},q_{\mathrm{MJCF,max}}]$，其中 $\delta$ 为关节制动余量。[control-arm/control_arm/hardware.py:39](control-arm/control_arm/hardware.py#L39)
+
+内置 `arm4` 实机场景按达妙网页的单臂安装方式横装基座。网页使用 Y 轴向上，换成工作台 Z 轴向上后，底座旋转为 $R_x(90^\circ)R_y(90^\circ)$，原点为 $(0,0,0.62)\,\mathrm m$。世界坐标中的模型、TCP 和 PSO 使用同一个基座变换。已有以旧竖装场景记录的世界 XYZ 目标需重新量取。纯仿真按 MJCF 的安装定义加载。[control-arm/control_arm/model.py:32](control-arm/control_arm/model.py#L32) · [达妙网页单臂安装](ttt/dm-motor-h7/arm_control_panel.html#L2358)
 
 ### 4.0 双目定位与双臂安装
 

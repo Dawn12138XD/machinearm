@@ -1,4 +1,4 @@
-"""MJCF -> stable joints/frames/TCP -> actual, preview and candidate workspaces.
+"""MJCF + runtime.py hardware mount selection -> joints, frames and TCP.
 
 Joint: compiled addresses, gear, limits and hardware slot. Scene: sole MjModel.
 FrameSnapshot: read-only world transforms from a single state/session.
@@ -29,6 +29,9 @@ GROUP_LABELS = {"arm": "单臂", "left": "左臂", "right": "右臂"}
 GEOMETRY_MARGIN = .002  # m, geometric screening of convex geoms
 FRAME_HISTORY_SAMPLES = 512
 FRAME_TIME_TOLERANCE_S = 1e-6
+# dm-motor-h7 single-arm mount: Three.js Ry(90°), then Y-up to Z-up.
+H7_MOUNT_POS = (0., 0., .62)  # m in the world frame
+H7_MOUNT_QUAT = (.5, .5, .5, .5)  # wxyz, Rx(90°) @ Ry(90°)
 
 
 @dataclass(frozen=True)
@@ -338,7 +341,8 @@ def save_joint_model(name, version_id, layout, archive):
 class Scene:
     """model is compiled once. data owns actual state, preview/IK use separate MjData."""
 
-    def __init__(self, name, archive=None, *, tcp_draft=None, joint_draft=None, assembly_draft=None, component=False):
+    def __init__(self, name, archive=None, *, tcp_draft=None, joint_draft=None,
+                 assembly_draft=None, component=False, h7_mount=False):
         archive = archive or Archive()
         self.name = name
         name, layers = _model_layers(name, archive)
@@ -379,6 +383,9 @@ class Scene:
             else:
                 raise ValueError(f"场景不存在 {name}")
             spec = mj.MjSpec.from_file(str(path))
+            if h7_mount and self.name == "arm4":
+                base = spec.body("base_link")
+                base.pos, base.quat = H7_MOUNT_POS, H7_MOUNT_QUAT
             if self.builtin and name in ("arm4_final", "arm4_final_gripper"):
                 spec.body("joint7").add_site(name="gripper_tip", pos=FINGERTIP, size=[.004, 0, 0])
             if not component:

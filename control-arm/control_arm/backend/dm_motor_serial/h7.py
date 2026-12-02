@@ -3,7 +3,7 @@ pages.py / runtime.py -> motor-h7 Flash payloads -> ACK and 0x83 readback.
 
 Feedback keeps degrees, rad/s, per-axis CAN age and board identity.
 FeedbackReader recognizes protected motion only by a full nonce-matched timed
-reply. Legacy boards report raw angles through an explicit 0x30 query.
+reply. Legacy 0x81 reports feed display only, using host age and CAN-offline status.
 Defaults: ACK_WAIT=.14 s, CAN_AGE_MAX=.15 s, MAX_AGE=.20 s, MAX_SKEW=.08 s,
 LEGACY_REPROBE=.50 s. Motor position fields cover +/-12.5 rad in degrees.
 Flash writes allow 3 s for erase/program. Limits use 0.1 deg in [-360, 360],
@@ -30,6 +30,7 @@ HANGING_TOLERANCE_DEG = 2.
 CAN_AGE_MAX, MAX_AGE, MAX_SKEW = .15, .20, .08
 LEGACY_REPROBE = .50
 MOTOR_POSITION_MAX = degrees(12.5)
+CAN_OFFLINE = 0x0F
 NONCE_SIZE = 4
 STATE_SIZE = STATE_RECORD.size * JOINT_COUNT
 AGE_RECORD = Struct(f"<{JOINT_COUNT}H")
@@ -125,10 +126,17 @@ class Feedback:
     ages: tuple | None
     identity: str | None = None
 
+    def display_valid(self, now, motor):
+        state = self.states[motor]
+        return (0 <= now-self.at <= MAX_AGE and state.state != CAN_OFFLINE
+                and isfinite(state.position_deg) and isfinite(state.velocity_rad_s)
+                and (self.ages is None or self.valid(now, motor)))
+
     def valid(self, now, motor):
         state = self.states[motor]
         return (self.ages is not None and self.ages[motor] <= CAN_AGE_MAX
                 and 0 <= now-self.at and now-self.at+self.ages[motor] <= MAX_AGE
+                and state.state != CAN_OFFLINE
                 and isfinite(state.position_deg) and isfinite(state.velocity_rad_s))
 
     def valid_group(self, now, slots=tuple(range(JOINT_COUNT))):
@@ -164,11 +172,12 @@ class FeedbackReader:
             if self.timed_seen:
                 return None
             self._probe_after = monotonic() + LEGACY_REPROBE
+        sent = monotonic()
         try:
             states = link.query_joint_states(timeout=self.legacy_timeout)
         except TimeoutError:
             return None
-        return Feedback(monotonic(), states, None)
+        return Feedback(sent, states, None)
 
     def _read_timed(self, link):
         nonce = token_bytes(NONCE_SIZE)

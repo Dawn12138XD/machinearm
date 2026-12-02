@@ -162,7 +162,7 @@ class JointRow(W.QFrame):
         last = arm.last[index]
         last_angle = bool(np.isfinite(last))
         can_edit = (not preview and not hardware_absent and not self.readonly and owner_can_edit
-                    and index not in arm.locked and (mode == "simulation" or live_angle))
+                    and index not in arm.locked and (mode == "simulation" or (arm.calibration is not None and live_angle)))
         value = arm.reference[index] if self.readonly else arm.goal[index]
         status, motor = "", ""
         if hardware_absent:
@@ -184,7 +184,7 @@ class JointRow(W.QFrame):
         self.input.setEnabled(can_edit)
         self.actual.setVisible(not hardware_absent)
         if not self.readonly:
-            self.fixed.setEnabled(not preview and (mode == "simulation" or last_angle))
+            self.fixed.setEnabled(not preview and (mode == "simulation" or bool(arm.calibration and last_angle)))
             with silent(self.fixed):
                 self.fixed.setChecked(index in arm.locked)
             for tool in self.controls:

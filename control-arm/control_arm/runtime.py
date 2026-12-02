@@ -4,7 +4,8 @@ Runtime owns one MjData and task state. Arm owns reference, calibration and leas
 Worker owns control timing and the latest-only input mailbox.
 spatial.py solves and rechecks TCP goals; trajectory.py splices the running q/v/a.
 pages.py motor-h7 operations -> hardware.py Flash transaction -> H7 readback
-    -> active motor limit intersection, optional arm4 archive import.
+    -> motor-to-model angles + model.py H7 mount -> FK and viewport.py.
+records.py motion calibration -> active limits and protected H7 commands.
 SI defaults: DT=.02, SIM_V=1.2, REAL_V=.35, SIM_A=3, REAL_A=.75, JERK=12.
 """
 from collections import OrderedDict, deque
@@ -24,7 +25,8 @@ from .backend.dual_arm_control import (ITERATIONS, PARTICLES, TARGET_RESET_DISTA
                                        AdaptiveLRScheduler)
 from .backend.dm_motor_serial.h7 import (CAPTURE_HANGING, QUERY_CALIBRATION, SET_SOFT_LIMITS,
                                          BoardCalibration, board_limits_payload)
-from .hardware import H7_HANGING_Q0_DEG, MOTOR_ACCEL_MAX, MOTOR_SPEED_MAX, STILL, Calibration, SerialArm
+from .hardware import (H7_HANGING_Q0_RAD, MOTOR_ACCEL_MAX, MOTOR_SPEED_MAX, STILL,
+                       Calibration, SerialArm, motor_to_model)
 from .model import FrameHistory, Scene, capture_frames
 from .records import Archive, Telemetry, atomic_write, identifier
 from .rl_contract import PERIOD, action_target, constrain, observation
@@ -66,6 +68,7 @@ class Arm:
     velocity: np.ndarray | None = None
     previous_sample: tuple | None = None
     complete_feedback: bool = False
+    pose_valid: bool = False  # Full display pose, including legacy read-only feedback.
     acceleration: np.ndarray | None = None
     raw: tuple = ()
     stamp: float | None = None
@@ -120,6 +123,8 @@ class ArmView:
     policy_ref: str | None
     board_calibration: BoardCalibration | None
     flash_busy: bool
+    flash_pose: bool
+    legacy_feedback: bool
 
 
 @dataclass(frozen=True)
@@ -192,7 +197,7 @@ class Runtime:
         try:
             from .compatibility import prepare_scene
             prepare_scene(self.archive, name)
-            scene = Scene(name, self.archive)
+            scene = Scene(name, self.archive, h7_mount=mode == "hardware")
             if mode == "hardware" and scene.tcp_revision:
                 raise ValueError("自定义 TCP 模型版本需要实体工具验证，目前用于仿真")
             if mode == "hardware" and scene.assembly:
@@ -240,7 +245,9 @@ class Runtime:
         self.pool.shutdown(wait=True, cancel_futures=True)
 
     def q0(self, arm):
-        return np.array([arm.calibration.q0[j.motor] if arm.calibration and j.motor is not None
+        origin = (arm.calibration.q0 if arm.calibration else
+                  H7_HANGING_Q0_RAD if self._live_board_mapping(arm) else None)
+        return np.array([origin[j.motor] if origin is not None and j.motor is not None
                          else self.scene.default_q[j.qpos] for j in arm.axes])
 
     def limits(self, arm):
@@ -298,9 +305,17 @@ class Runtime:
         return frame.identity if frame else None
 
     def _board_report(self, arm):
+        frame = self._frame(arm)
         received = getattr(arm.serial, "board_calibration", None)
-        if received and received[0] == arm.identity == self._board(arm):
+        if received and frame and received[0] == frame.identity and (not arm.identity or arm.identity == frame.identity):
             return received[1]
+
+    def _live_board_mapping(self, arm):
+        if self.scene.name != "arm4":
+            return None
+        board = self._board_report(arm)
+        if board is not None and board.calibrated and self._board_zero_is_current(arm):
+            return board
 
     def _check_board_mapping(self, group, arm, candidate):
         if arm.flash_job:
@@ -332,7 +347,7 @@ class Runtime:
         self.retired_links = [s for s in self.retired_links if s.live]
         if any(s.port.upper() == port.upper() for s in self.retired_links):
             raise ValueError("串口正在释放，请稍后重试")
-        if device != arm.device:
+        if not device or device != arm.device:
             arm.calibration = None
             self._reset_hardware_pose(arm)
         arm.device, arm.identity = device, expected
@@ -369,7 +384,7 @@ class Runtime:
         arm.serial = None
         arm.flash_job = None
         arm.raw = ()
-        arm.confirmed = arm.complete_feedback = False
+        arm.confirmed = arm.complete_feedback = arm.pose_valid = False
         arm.actual = arm.velocity = arm.acceleration = arm.previous_sample = None
 
     def load_calibration(self, group, ref):
@@ -387,9 +402,10 @@ class Runtime:
         arm.confirmed = False
 
     def _zero_epoch(self, arm):
-        if not arm.identity:
+        identity = arm.identity or self._board(arm)
+        if not identity:
             return None
-        file = self.archive.root / "invalidations" / (identifier(arm.identity) + ".txt")
+        file = self.archive.root / "invalidations" / (identifier(identity) + ".txt")
         return file.read_text(encoding="utf-8").strip() if file.is_file() else None
 
     def hardware_zero(self, group, index):
@@ -423,6 +439,9 @@ class Runtime:
         arm = self.arms[group]
         if not arm.serial or not arm.serial.live:
             raise ValueError("实机串口未连接")
+        frame = self._frame(arm)
+        if frame and frame.ages is None:
+            raise ValueError("原版 H7 的 0x81 反馈用于姿态显示，请在达妙网页操作电机")
         self.stop(group)
         axes = arm.axes if index is None else [arm.axes[index]]
         slots = tuple(j.motor for j in axes if j.motor is not None)
@@ -548,6 +567,14 @@ class Runtime:
     def refresh_board_calibration(self, group):
         self._start_flash(group, "读取达妙 Flash")
 
+    def use_board_pose(self, group):
+        arm = self.arms[group]
+        if self.preview is not None or arm.flash_job or not self._live_board_mapping(arm):
+            raise ValueError("请退出标定预览并确认板卡已有可用的下垂零位")
+        self._idle(arm, "使用板卡 Flash 显示姿态，运动待确认")
+        arm.calibration, arm.confirmed = None, False
+        arm.previous_sample = None
+
     def capture_board_hanging(self, group):
         self._start_flash(group, "下垂零位", QUERY_CALIBRATION, CAPTURE_HANGING)
 
@@ -562,12 +589,15 @@ class Runtime:
 
     def _start_flash(self, group, name, command=None, payload=b""):
         arm = self.arms[group]
-        if self.mode != "hardware" or not arm.device or not arm.identity or self._board(arm) != arm.identity:
-            raise ValueError("请先在硬件页连接并登记当前 H7 板卡")
+        frame = self._frame(arm)
+        if self.mode != "hardware" or frame is None or (arm.identity and frame.identity != arm.identity):
+            raise ValueError("请在硬件页连接 H7 并等待读到反馈")
         if self.preview is not None or arm.flash_job:
             raise ValueError("请退出档案标定预览并等候当前 Flash 操作完成")
         before = self._board_report(arm)
         if command is not None:
+            if not arm.device or not arm.identity:
+                raise ValueError("请先登记支持 0x84 的 H7 板卡")
             if before is None:
                 raise ValueError("请先读取板卡 Flash 配置")
             self._calibration_feedback(arm)
@@ -578,7 +608,16 @@ class Runtime:
         arm.status = f"正在处理 {name}，请等待板卡回读"
 
     def _flash_epoch_file(self, arm):
-        return self.archive.root / "invalidations" / (identifier(arm.identity) + ".flash.txt")
+        return self.archive.root / "invalidations" / (identifier(arm.identity or self._board(arm)) + ".flash.txt")
+
+    def _board_zero_is_current(self, arm):
+        epoch = self._zero_epoch(arm)
+        if not epoch:
+            return True
+        try:
+            return self._flash_epoch_file(arm).read_text(encoding="utf-8").strip() == epoch
+        except FileNotFoundError:
+            return False
 
     def _finish_flash(self, arm):
         name, future, capture = arm.flash_job
@@ -605,12 +644,10 @@ class Runtime:
         if not report or not report.calibrated:
             raise ValueError("缺少身份匹配的达妙 Flash 下垂标定，请重新读取或采集下垂零位")
         epoch = self._zero_epoch(arm)
-        if epoch:
-            capture = self._flash_epoch_file(arm)
-            if not capture.is_file() or capture.read_text(encoding="utf-8") != epoch:
-                raise ValueError("电机已重新存零，请先在标定页重新采集 Flash 下垂零位")
+        if not self._board_zero_is_current(arm):
+            raise ValueError("电机已重新存零，请先在标定页重新采集 Flash 下垂零位")
         fields = dict(device=arm.device, model_ref=self.scene.model_ref, group=group,
-                      joint_sig=self.scene.registry.signature(group), q0=tuple(np.deg2rad(H7_HANGING_Q0_DEG)),
+                      joint_sig=self.scene.registry.signature(group), q0=H7_HANGING_Q0_RAD,
                       m0=report.zero_deg, direction=report.direction, ratio=(1.,)*7,
                       motor_min=report.min_deg, motor_max=report.max_deg,
                       margin=(float(np.deg2rad(margin_deg)),)*7, zero_epoch=epoch,
@@ -627,7 +664,7 @@ class Runtime:
         self._reset_hardware_pose(arm)
         arm.calibration = Calibration(ref, **fields)
         arm.confirmed = False
-        self.status = f"已导入达妙 Flash 标定 {ref}，请确认本次零位"
+        self.status = f"已保存 H7 运动标定 {ref}，请确认本次零位"
         return ref
 
 
@@ -644,6 +681,8 @@ class Runtime:
     def _check_ready(self, arm, indices):
         if self.preview is not None:
             raise ValueError("标定预览期间运动锁定")
+        if self.mode == "hardware" and not arm.calibration and self._live_board_mapping(arm):
+            raise ValueError("当前为 H7 Flash 实时姿态，运动前须保存并确认运动标定")
         q, v = self.actual(arm)
         lo, hi, _, _ = self.limits(arm)
         if any(not lo[i]-1e-7 <= q[i] <= hi[i]+1e-7 or not np.isfinite(v[i]) for i in indices):
@@ -941,23 +980,26 @@ class Runtime:
     def tcp(self, arm):
         if not arm.tcp:
             return None
-        if self.mode == "hardware" and not arm.complete_feedback:
+        if self.mode == "hardware" and not arm.pose_valid:
             return None
         return self.scene.pose(self.data, arm.tcp)
 
     def _reset_hardware_pose(self, arm):
         arm.last = arm.actual = arm.velocity = arm.acceleration = arm.previous_sample = None
-        arm.complete_feedback = False
+        arm.complete_feedback = arm.pose_valid = False
         for j in arm.axes:
             self.data.qpos[j.qpos] = self.scene.default_q[j.qpos]
             self.data.qvel[j.dof] = 0.
 
-    def _pose_status(self, group, arm, q):
+    def _pose_status(self, group, arm, q, flash_pose, legacy):
         if self.mode == "simulation":
             return "仿真姿态"
         if self.preview_group == group:
             return "标定预览"
-        if arm.complete_feedback:
+        if arm.pose_valid and flash_pose:
+            source = "0x81 只读" if legacy else "0x84 · 运动待确认"
+            return f"已同步（H7 Flash · {source}）"
+        if arm.pose_valid:
             return "已同步（实体轴）"
         had_pose = arm.last is not None and np.isfinite(arm.last).any()
         fallback = "保留最后有效角" if had_pose else "显示模型初始姿态"
@@ -967,12 +1009,14 @@ class Runtime:
         if current:
             axes = sum(j.motor is not None for j in arm.axes)
             if current == axes:
-                return "轴间反馈时间差过大，姿态未同步"
+                return "轴间反馈时间差过大，整臂姿态未同步"
             return f"部分同步 {current}/{axes} 轴（其余显示最后有效角或初始角）"
-        if arm.raw and not arm.calibration:
-            return "未加载标定，显示模型初始姿态"
         if had_pose and arm.raw:
             return "反馈过期或无效，保留最后有效角"
+        if arm.raw and not arm.calibration and not flash_pose:
+            if self.scene.name == "arm4":
+                return "等待可用的 H7 下垂零位，或加载已有标定档案"
+            return "未加载标定，显示模型初始姿态"
         return f"等待有效反馈，{fallback}"
 
     def _refresh_hardware(self, now):
@@ -980,27 +1024,39 @@ class Runtime:
             if arm.flash_job:
                 self._finish_flash(arm)
             board = self._board_report(arm)
-            if (not arm.flash_job and board is not None and arm.calibration and arm.calibration.board_reference is not None
-                    and arm.calibration.board_reference != board.reference):
+            calibration = arm.calibration
+            if (not arm.flash_job and board is not None and calibration and calibration.board_reference is not None
+                    and calibration.board_reference != board.reference):
                 status = arm.status if "板卡回读" in arm.status else "Flash 零位或极性已变化"
-                self._idle(arm, status + "，请重新导入适用档案")
-                arm.calibration, arm.confirmed = None, False
-                self._reset_hardware_pose(arm)
+                self._idle(arm, status + "，请核对实时姿态后重新保存运动标定")
+                arm.calibration = calibration = None
+                arm.confirmed = False
+                arm.previous_sample = None
             count = len(arm.axes)
             last = arm.last if arm.last is not None else np.full(count, np.nan)
             q, v = np.full(count, np.nan), np.full(count, np.nan)
             frame = self._frame(arm)
             arm.raw = frame.states if frame else ()
             arm.stamp = frame.at if frame else None
-            arm.complete_feedback = bool(frame and arm.calibration and arm.identity == frame.identity
-                                         and frame.valid_group(now))
-            if frame and arm.calibration and arm.identity == frame.identity:
+            flash = self._live_board_mapping(arm) if calibration is None else None
+            mapped_profile = (frame and calibration and arm.identity == frame.identity
+                              and (calibration.board_reference is None
+                                   or (board is not None and board.reference == calibration.board_reference)))
+            arm.complete_feedback = bool(mapped_profile and frame.valid_group(now))
+            arm.pose_valid = arm.complete_feedback
+            if frame and (mapped_profile or flash):
+                if mapped_profile:
+                    origin, zero, multiplier = calibration.q0, calibration.m0, calibration.multiplier
+                else:
+                    origin, zero, multiplier = H7_HANGING_Q0_RAD, flash.zero_deg, flash.direction
+                    arm.pose_valid = (frame.valid_group(now) if frame.ages is not None else
+                                      all(frame.display_valid(now, slot) for slot in range(7)))
                 for i, j in enumerate(arm.axes):
                     k = j.motor
-                    if k is not None and frame.valid(now, k):
+                    if k is not None and frame.display_valid(now, k):
                         record = frame.states[k]
-                        q[i] = last[i] = arm.calibration.to_model(record.position_deg, k)
-                        v[i] = record.velocity_rad_s/arm.calibration.multiplier[k]
+                        q[i] = last[i] = motor_to_model(record.position_deg, origin[k], zero[k], multiplier[k])
+                        v[i] = record.velocity_rad_s/multiplier[k]
                         self.data.qpos[j.qpos], self.data.qvel[j.dof] = q[i], v[i]
                 if arm.previous_sample is None or arm.previous_sample[0] != frame.at:
                     arm.acceleration = None
@@ -1014,7 +1070,7 @@ class Runtime:
         if len(self.arms) == 1:
             group, arm = next(iter(self.arms.items()))
             # Seed from the first calibrated TCP and preserve any operator target.
-            if self.targets.get(group, now, source="manual")[1] is None:
+            if arm.complete_feedback and self.targets.get(group, now, source="manual")[1] is None:
                 pose = self.tcp(arm)
                 if pose is not None:
                     self.set_target(group, pose[:3, 3])
@@ -1219,15 +1275,18 @@ class Runtime:
             tcp = self.tcp(arm)
             _, target = self.targets.get(group, now, real=self.mode == "hardware")
             _, manual = self.targets.get(group, now, source="manual")
+            frame = self._frame(arm)
+            flash_pose = arm.calibration is None and self._live_board_mapping(arm) is not None
+            legacy = frame is not None and frame.ages is None
             arms[group] = ArmView(
                 tuple(j.key for j in arm.axes), tuple(self.q0(arm)),
                 tuple(zip(*self.limits(arm)[:2])), tuple(q), tuple(last), tuple(v), tuple(goal),
                 tuple(arm.reference.q), arm.raw, arm.owner, arm.status,
-                arm.serial.status if arm.serial else "未连接", self._pose_status(group, arm, q),
+                arm.serial.status if arm.serial else "未连接", self._pose_status(group, arm, q, flash_pose, legacy),
                 None if tcp is None else tuple(tcp[:3, 3]), target, manual, tuple(arm.locks),
                 arm.device, arm.calibration, arm.confirmed, self._board(arm), arm.result, arm.algorithm,
                 self.targets.sources.get(group, "manual"), arm.tcp, arm.policy.reference if arm.policy else None,
-                self._board_report(arm), arm.flash_job is not None)
+                self._board_report(arm), arm.flash_job is not None, flash_pose, legacy)
         frames = None
         if self.mode == "simulation" or self.feedback_complete():
             frames = capture_frames(self.scene.model, self.data, self.session, now)
@@ -1359,7 +1418,7 @@ class Worker:
             if method in ("stop", "stop_all", "switch", "disconnect", "begin_calibration",
                           "set_source", "set_tcp", "choose_algorithm", "load_calibration",
                           "save_calibration", "import_board_calibration", "hardware_zero",
-                          "refresh_board_calibration", "capture_board_hanging", "flip_board_polarity",
+                          "refresh_board_calibration", "use_board_pose", "capture_board_hanging", "flip_board_polarity",
                           "save_board_limits"):
                 self.latest.clear()
             if latest is None:

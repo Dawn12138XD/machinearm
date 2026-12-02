@@ -11,7 +11,7 @@
 | **1 双臂 PSO 点位** | 在下表选择连接方式。仿真使用 `arm4_final_gripper` 双臂。 |
 | **2 PPO / SAC 策略** | 选择 PPO 或 SAC 后打开 `arm4` 单臂空间页。等待权重加载提示，编辑目的点后按「开始跟踪」。仿真不打开串口。 |
 | **3 双目识别** | 打开内置双臂仿真。左侧三维视口显示双目相机和黄色感知球，右侧上下排列左目和右目 RGB。框选同一个球并定位成功后，显示同帧坐标、误差、检测置信度和青色目标框。 |
-| **4 实机逐关节控制与标定** | **1** 打开 `arm4` 单臂，适用于现有 COM11 单臂档案。**2** 打开 `arm4_final_gripper` 双臂。两项均进入硬件页，手动连接、加载标定及使能。子菜单按 `Q` 退出。 |
+| **4 实机逐关节控制与标定** | **1** 打开 `arm4` 单臂硬件页，选 COM 连接后查看板卡角和三维姿态。**2** 打开 `arm4_final_gripper` 双臂硬件页，分别连接和加载两臂档案。子菜单按 `Q` 退出。 |
 | **5 独立强化学习训练** | 打开 PPO/SAC 训练工具，选择模型、设备、步数和检查点输出位置。 |
 | **6 控制平台总览** | 打开纯仿真。上次保存的场景和 TCP 可恢复，启动时所有任务为待机。 |
 
@@ -30,12 +30,12 @@
 | 总览 | 查看左右臂控制权、连接和运动状态。顶部可切换模式、当前操作臂以及停止全部运动。 |
 | 关节 | 每轴编辑目标或使用 ±1°、±10° 和归零。滑块提交最新值并规划。实际角、参考曲线、反馈过期和越限独立显示。可固定轴、保存和加载姿态。纯仿真可开始失重示教，按轴施加外力、录制并回放。 |
 | 空间 | 选择 TCP、算法、来源和表达参考系。仿真与单臂实机 PSO 可拖动目标球或编辑 XYZ。点一次「开始跟踪」后，PSO 随目标变化在线更新轨迹。停止后仍可编辑目标。PSO 显示逆解时间、迭代、残差及轨迹状态。PPO/SAC 使用与位置或位姿目标匹配的策略。 |
-| 标定 | 写入达妙 H7 板卡的下垂零位、极性和逐轴软限位。工作台档案标定可另行采集方向、倍率及行程，角度预览只移动三维模型。 |
+| 标定 | 查看当前姿态来源、达妙 H7 的下垂零偏、极性和软限位。支持 `0x84` 的已登记板卡可写入并立即核对姿态。手动标定可另行采集方向、倍率及行程。 |
 | 监测 | 选择单轴指标或比较多个轴的实际角。曲线、RMSE 和 CSV/JSON 共用同一状态源。实机加速度使用速度差分。 |
 | 视觉 | 拖动三维场景里的黄色感知球，在上下画面框选，查看同帧世界坐标、检测置信度和配对目标框。可暂停、清除目标、关闭相机或导出误差。 |
 | 模型 | 加载单臂、T 型双臂、已导入模型或已保存的组件树。查看兼容性、关节和采样坐标，编辑控制组、组件安装和固定 TCP，保存版本包和工作空间。 |
 | 算法 | 查看当前控制权、TCP，进入 PSO/PPO/SAC 配置或打开训练工具。 |
-| 硬件 | 刷新串口、读设备身份和原始电机角，选择设备及标定档案，确认本次零位，单轴/整臂使能或失能。单轴电机存零单独操作。 |
+| 硬件 | 连接和查看原始电机角，已标定的内置单臂自动同步。运动操作包括保存或加载标定、确认本次零位、使能及电机存零。 |
 
 ### PSO 目标球与双目框选
 
@@ -48,26 +48,26 @@
 
 ### 达妙 H7 板卡 Flash 标定
 
-1. 从 `control-arm/start.bat` 选 **4 → 1**（内置 `arm4` 单臂）或 **4 → 2**（`arm4_final_gripper` 双臂）。在「硬件」页选择当前臂的 COM，连接匹配的设备档案，或登记当前板卡。点击「标定 → 读取板卡 Flash」，核对板卡身份、极性、零偏和软限位。双臂按顶部所选臂分别操作。只有传统 `0x81` 反馈时可在硬件页读电机角。Flash 写入使用带身份及 CAN 年龄的 `0x84` 反馈。[start.bat:90](start.bat#L90) · [control_arm/pages.py:449](control_arm/pages.py#L449)
-2. 支撑实体臂，使 J1–J7 失能并保持静止。将实体臂摆到既定自然下垂姿态，点击「标定下垂零位」并确认。板卡用当前七轴角度保存下垂零偏，界面在收到 ACK 并校验新回读后显示结果。已标定时，选中轴并点击「翻转所选轴极性」，确认后将七轴极性和现有零偏写入板卡。[control_arm/pages.py:592](control_arm/pages.py#L592) · [firmware/main.c:790](firmware/main.c#L790)
-3. 下拉框选择 J1–J7 之一，核对当前板端值，填上下限并点「写入所选轴软限位」。确认后用当前板端值补齐其余六轴，一次写入七组端点。板端使用电机角，允许 −360.0° 至 +360.0°，步长 0.1°，跨度须大于 5.0°。七轴实际角须落在拟写入的范围内。固件出厂默认 J1 至 J7 依次为 ±175°、±165°、±170°、±160°、±175°、±135°、±180°，编辑框以所选板卡回读值为起始值。设置存入当前板卡 Flash，供固件和工作台读取。[control_arm/backend/dm_motor_serial/h7.py:62](control_arm/backend/dm_motor_serial/h7.py#L62) · [firmware/main.c:770](firmware/main.c#L770) · [firmware/User/arm_kin_dyn.c:39](firmware/User/arm_kin_dyn.c#L39)
-4. 写入期间当前臂停止控制并锁定使能。底栏或标定页显示反馈不足、拒绝、超时及回读不符。失败时核对接线、七轴反馈和输入，再点「读取板卡 Flash」复核后重试。若写入结果未确认，重新写入并收到匹配回读后才能确认零位，也可复位板卡后重新连接并核对持久化结果。工作台确认零位后才可恢复运动。[control_arm/hardware.py:181](control_arm/hardware.py#L181) · [control_arm/runtime.py:563](control_arm/runtime.py#L563)
+1. 从 `control-arm/start.bat` 选 **4 → 1**，在「硬件」页选择实际 COM 并连接。工作台读取板卡 Flash 和反馈，已标定时按达妙网页的横装基座显示内置 `arm4` 的姿态。在「标定」页可重读 Flash，并查看七轴的零偏、极性和软限位。已有手动档案且希望查看板卡映射时，点击「查看板卡姿态」。该操作结束当前任务并退出本次运动标定，已保存档案可再次加载。[start.bat:90](start.bat#L90) · [control_arm/pages.py:457](control_arm/pages.py#L457)
+2. 原版 H7 使用 `0x81`，可以在工作台查看角度和三维姿态。需要改板卡标定时，先断开工作台串口，在达妙网页完成标定，再关闭网页串口并重新连接。带 `0x84` 的板卡可在工作台登记后写入。先支撑实体臂，使七轴失能静止并自然下垂，点击「标定下垂零位」并确认。收到 ACK 和匹配回读后，模型按新零偏更新。选中轴并点击「翻转所选轴极性」，等待读回后手动转动该轴，对照视口中的转向。双臂按顶部所选臂分别维护 Flash，模型映射使用各臂工作台档案。[control_arm/pages.py:673](control_arm/pages.py#L673) · [firmware/main.c:790](firmware/main.c#L790)
+3. 下拉框选择 J1–J7 之一，核对当前板端值，填上下限并点「写入所选轴软限位」。确认后用当前板端值补齐其余六轴，一次写入七组端点。板端使用电机角，允许 −360.0° 至 +360.0°，步长 0.1°，跨度须大于 5.0°。七轴实际角须落在拟写入的范围内。固件出厂默认 J1 至 J7 依次为 ±175°、±165°、±170°、±160°、±175°、±135°、±180°，编辑框以所选板卡回读值为起始值。设置存入当前板卡 Flash，供固件和工作台读取。[control_arm/backend/dm_motor_serial/h7.py:63](control_arm/backend/dm_motor_serial/h7.py#L63) · [firmware/main.c:770](firmware/main.c#L770) · [firmware/User/arm_kin_dyn.c:39](firmware/User/arm_kin_dyn.c#L39)
+4. 写入期间当前臂停止控制并锁定使能。底栏或标定页显示反馈不足、拒绝、超时及回读不符。失败时核对接线、七轴反馈和输入，再点「读取板卡 Flash」复核后重试。若写入结果未确认，重新写入并收到匹配回读后才能确认零位，也可复位板卡后重新连接并核对持久化结果。工作台确认零位后才可恢复运动。[control_arm/hardware.py:181](control_arm/hardware.py#L181) · [control_arm/runtime.py:590](control_arm/runtime.py#L590)
 
 ### 实机连接、标定与存零
 
-1. 从菜单 **4 → 1** 打开单台 `arm4`，或从 **4 → 2** 打开双臂。硬件页按当前场景、臂和关节签名筛选设备，再按所选设备筛选标定。只有一个匹配项时自动预选，可手动改选其他版本。设备档案提供 COM 提示，可刷新列表或输入实际 `COM` 名称。点击「连接并读取反馈」后会显示串口电机角（°）和状态。已有标定时选择版本并点「加载」，继续执行第 4 步。首次绑定选「新设备／只读」连接，核对接线后点「登记当前板卡」，输入由字母、数字、点、下划线或短横线组成的 ID。`0x81` 可只读查看，实体使能依赖 `0x84` 回显及匹配的板卡身份和 CAN 年龄。连接失败或 CAN 离线时查看状态和底栏，核对串口占用、电机供电和 CAN 后重新连接。[control_arm/pages.py:279](control_arm/pages.py#L279) · [固件协议](firmware/README.md#串口协议)
-2. 首次标定或标定失效时，让实体臂静止、失能并有可靠支撑。进入标定预览，在完整模型上调各轴至实体参考姿态，点「采集第一参考姿态」。再在已知安全范围内摆放一组不同姿态，用预览对齐后点「采集第二点／补齐各轴」。两点采集可分轴累积。已核验的方向和倍率也可手动填入，此时保存前恢复第一参考姿态。原始电机反馈始终由串口更新。[control_arm/pages.py:449](control_arm/pages.py#L449) · [control_arm/runtime.py:444](control_arm/runtime.py#L444)
+1. 工作台运动使用 `0x84` 和匹配的档案。硬件页按场景、臂和关节签名筛选设备，再按设备筛选标定。有一个匹配项时自动预选。设备档案提供 COM 提示，可刷新列表或输入实际 COM。已有标定时，连接后选择版本并点「加载」，继续第 4 步。首次绑定选「新设备／只读」连接，核对接线后点「登记当前板卡」，输入由字母、数字、点、下划线或短横线组成的 ID。连接失败或 CAN 离线时查看状态和底栏，核对串口占用、电机供电和 CAN。[control_arm/pages.py:279](control_arm/pages.py#L279) · [固件协议](firmware/README.md#串口协议)
+2. 内置单臂已按达妙下垂标定时，可直接保存 H7 运动标定。手动标定时，让实体臂静止、失能并有可靠支撑。进入手动标定预览，在完整模型上调各轴至实体参考姿态，点「采集第一参考姿态」。再在已知安全范围内摆放一组不同姿态，用预览对齐后点「采集第二点／补齐各轴」。两点采集可分轴累积。已核验的方向和倍率也可手动填入，此时保存前恢复第一参考姿态。原始电机反馈始终由串口更新。[control_arm/pages.py:449](control_arm/pages.py#L449) · [control_arm/runtime.py:444](control_arm/runtime.py#L444)
 3. 逐轴填电机坐标的下限、上限，或在当前已确认安全的姿态选中表格行再采集端点。填写制动余量（关节 °）后保存。软件零位可沿用现有档案的参考模型姿态和方向倍率，用新鲜静止反馈更新电机零偏。此前迁入的 JSON 放在 `local/legacy`，可由「载入旧限位与倍率」读取并重新核验零位。标定档案存放在 `local/calibrations`，设备档案在 `local/devices`。
 4. 重启、重新连接或加载旧档案后，保持实体臂失能、静止并有支撑，核验装配与电机零点后点「确认本次零位」。选择单轴或所有实体轴，点「使能」，在表中核对状态 `1`。使能被拒绝时按底栏提示检查标定、反馈或限位。使能后可在关节页提交目标角或在空间页开始 PSO，双臂运动需要两侧新鲜姿态。上位机将现有板端限位换算为关节角，应用制动余量并与 MJCF 限位取交集，手动档案还使用实测电机行程。固件独立校验板端限位和电机量程。用户零位来自标定参考姿态，仿真零位由 MJCF 定义。[control_arm/runtime.py:410](control_arm/runtime.py#L410) · [control_arm/runtime.py:644](control_arm/runtime.py#L644) · [control_arm/hardware.py:63](control_arm/hardware.py#L63)
-5. 「电机存零」修改选中电机自身的角度基准。确认该轴失能、静止并位于机械零点后点击。发令前记录本次板卡旧档案失效并撤销待发参考，ACK 表示板卡已转发，结果通过电机回读核对。然后重做完整档案标定，或在兼容的单臂上重新采集下垂零位后导入。软件归零对应运动命令，工作台软件零位标定保存本地档案，达妙下垂标定保存板卡的动力学参考零偏。[control_arm/runtime.py:393](control_arm/runtime.py#L393) · [firmware/main.c:930](firmware/main.c#L930)
+5. 「电机存零」修改选中电机自身的角度基准。确认该轴失能、静止并位于机械零点后点击。发令前记录本次板卡旧档案和原 Flash 映射失效并撤销待发参考，ACK 表示板卡已转发，结果通过电机回读核对。然后重做完整档案标定，或在内置单臂上重新采集 Flash 下垂零位。软件归零是运动命令，手动标定保存本地档案，达妙下垂标定保存板卡动力学参考零偏。[control_arm/runtime.py:411](control_arm/runtime.py#L411) · [firmware/main.c:930](firmware/main.c#L930)
 
-实机视口从打开场景起显示全部机械臂，并在视口上方逐臂标注姿态来源和同步状态。未收到有效标定反馈时显示模型初始姿态。部分轴反馈失效时只更新有效轴，其余轴保留最后有效角或初始角。反馈全失效或断开后，保留同一设备与标定的最后有效角并标注状态。改用其他设备、标定或电机基准后重新按新反馈同步。「已同步」表示实体轴反馈可用于 FK，加载标定及查看姿态后仍需按流程确认零位与使能。[control_arm/app.py:401](control_arm/app.py#L401) · [control_arm/runtime.py:872](control_arm/runtime.py#L872) · [control_arm/viewport.py:101](control_arm/viewport.py#L101)
+实机视口上方逐臂显示姿态来源和连接状态。`0x81` 用收到的串口帧和板卡的 CAN 离线标志更新画面，`0x84` 可另外校验逐轴 CAN 年龄。部分轴失效时，其余轴继续更新，失效轴保留最后有效角或初始角。全部失效或断开时冻结最近有效姿态。首帧无有效标定时显示初始姿态。原版固件断开重连会重读 Flash，使用本次连接的数据。运动依赖工作台已确认的设备和档案。[control_arm/app.py:407](control_arm/app.py#L407) · [control_arm/runtime.py:994](control_arm/runtime.py#L994) · [control_arm/viewport.py:101](control_arm/viewport.py#L101)
 
-**从达妙 Flash 导入单臂标定。** 在内置 `arm4` 单臂上登记设备，核对下垂姿态与软限位，保持七轴失能和静止。在硬件页点击「导入达妙 Flash 标定」，输入按设备验证的关节制动余量。界面起始值 2°，可填 0.01–180°，每轴有效行程须包含参考姿态与当前角。导入使用板卡零偏、极性、1∶1 倍率与 CAD 下垂角 `[-69, -88, 0, 0, 0, 0, 0]°`，成功后保存本机档案，接着按「确认本次零位」。刷新或重连会重读限位，板卡零偏或极性变化后重新导入。旧档案可继续加载并应用板端限位，重新导入可绑定当前 Flash 参考。双臂各自保存工作台的模型映射，使用所连板卡的软限位。[control_arm/pages.py:427](control_arm/pages.py#L427) · [control_arm/runtime.py:597](control_arm/runtime.py#L597)
+**保存 H7 运动标定。** 在内置 `arm4` 单臂上登记支持 `0x84` 的设备。核对视口姿态和板端软限位，保持七轴失能静止，在硬件页点击「保存 H7 运动标定」。按设备实测填写关节制动余量，输入框起始值 2°，范围 0.01–180°，每轴有效行程须包含参考姿态和当前角。档案保存板卡零偏、极性、1∶1 倍率与 CAD 下垂角 `[-69, -88, 0, 0, 0, 0, 0]°`，成功后按「确认本次零位」。限位从当前板卡读取，板卡零偏或极性改变后旧 H7 运动档案失效，实时姿态继续按当前 Flash 更新。手动档案可显式加载，工作台用其方向和倍率计算姿态。[control_arm/pages.py:435](control_arm/pages.py#L435) · [control_arm/runtime.py:636](control_arm/runtime.py#L636)
 
 工作台目录下的 `python -m control_arm.backend.dm_motor_serial COM11 --calibration` 可额外只读显示板载零偏、方向和软限位，适用于达妙原固件和新固件。关节页用模型标定姿态作用户角原点。空间页用带标定的模型角做 FK 和 PSO，单臂拖球与 XYZ 输入都提交世界坐标目标。两页的目标、参考和实际角可在监测页分别查看。输出异常先停止任务，按底栏状态检查串口、反馈年龄、使能和限位，再重新开始。[control_arm/backend/dm_motor_serial/__main__.py:21](control_arm/backend/dm_motor_serial/__main__.py#L21) · [control_arm/runtime.py:731](control_arm/runtime.py#L731)
 
-软件用双向模拟串口和 MuJoCo 验证旧档案、重连、双臂渲染、Flash 导入、逐关节位置参考及反馈失效。单臂拖球测试从硬件页加载旧格式档案，核对跟踪前只有目标变化、跟踪中有受保护的位置帧、反馈过期时停止以及恢复后保持待机。COM11 台架此前验证了七轴反馈同步、J1 使能及失能回读。实体拖球跟踪和双实体臂联动需要各自的实物验证。[tests/test_operator_flows.py:64](tests/test_operator_flows.py#L64) · [tests/test_operator_flows.py:200](tests/test_operator_flows.py#L200) · [tests/test_hardware_interop.py:130](tests/test_hardware_interop.py#L130)
+Qt 与模拟串口用例核验原版 `0x81` 即时映射、`0x84` 写入回读与实时更新、旧档案加载、离线冻结及断开重连。MuJoCo 核对下垂及非零关节姿态的 FK，跟踪测试覆盖受保护位置参考和反馈过期停机。COM11 过去验证过七轴反馈与 J1 使能及失能。本次横装映射、板卡写入和运动效果待台架核验。[tests/test_operator_flows.py:98](tests/test_operator_flows.py#L98) · [tests/test_hardware_interop.py:286](tests/test_hardware_interop.py#L286)
 
 ### 档案与训练
 
@@ -111,8 +111,9 @@
 | PPO/SAC 推理与训练 | [pages.py:114](control_arm/pages.py#L114) 目标与策略包， [training.py:199](control_arm/training.py#L199) 独立训练入口 | [policy.py:117](control_arm/policy.py#L117) 校验模型、TCP 与权重 → `ppo/ppo_agent.py` 或 `sac/sac_agent.py` 的 Actor → `rl_contract.py` 观测与有界动作 → [runtime.py:999](control_arm/runtime.py#L999) 仿真参考与反馈。训练使用 `backend/ppo/train.py` 或 `backend/sac/train.py`，对应 `arm_env.py` 提供环境，`training.py` 评估和导出。 |
 | 双目定位及评估 | [viewport.py:264](control_arm/viewport.py#L264) 拖黄色球 → [runtime.py:784](control_arm/runtime.py#L784) 修改场景位置，[pages.py:1026](control_arm/pages.py#L1026) 框选与导出 | [model.py:338](control_arm/model.py#L338) 加载 `upper_body.xml` 的相机外参和 `tracker/scene.xml` 的球 → [simulation.py:41](control_arm/backend/tracker/simulation.py#L41) 在主场景副数据区渲染 → [vision.py:35](control_arm/vision.py#L35) 同帧采集 → [service.py:272](control_arm/backend/tracker/service.py#L272) 输出配对检测框、置信度和经 `triangulation.py` 解算的坐标 → [pages.py:1154](control_arm/pages.py#L1154) 高亮目标框，[evaluation.py:10](control_arm/backend/tracker/evaluation.py#L10) 对比真值与导出，[runtime.py:776](control_arm/runtime.py#L776) 发布有效世界估计。 |
 | 场景、仿真与实机视口 | [start.bat:90](start.bat#L90) 选择实机模型，[app.py:84](control_arm/app.py#L84) 管理场景、模式和操作臂 | [model.py:338](control_arm/model.py#L338) 装载模型和参考系，`backend/dual_arm_model.py` 组装 `upper_body.xml` 与 `models/arm4/arm4_final_gripper.xml` → [runtime.py:1069](control_arm/runtime.py#L1069) 推进仿真，或将 H7 的有效角映射到实机模型并更新 FK → [runtime.py:1117](control_arm/runtime.py#L1117) 发布姿态和来源快照 → [viewport.py:101](control_arm/viewport.py#L101) 渲染完整场景，[app.py:401](control_arm/app.py#L401) 显示逐臂同步状态。[tests/test_operator_flows.py:113](tests/test_operator_flows.py#L113) 验证两臂渲染及反馈状态。 |
-| 达妙 H7 板卡标定 | [pages.py:449](control_arm/pages.py#L449) 选择当前臂、采集下垂零位、翻转极性或编辑电机行程 → [runtime.py:563](control_arm/runtime.py#L563) 核验设备、反馈并冻结运动。 | [h7.py:62](control_arm/backend/dm_motor_serial/h7.py#L62) 编码原达妙指令 → [hardware.py:181](control_arm/hardware.py#L181) 按串口队列发送并等待 ACK → [main.c:770](firmware/main.c#L770) 处理并由 `arm_kin_dyn.c` 写入板卡 Flash → [h7.py:101](control_arm/backend/dm_motor_serial/h7.py#L101) 读取并校验回包 → `runtime.py` 更新限位、档案状态和界面反馈。[tests/test_hardware_interop.py:158](tests/test_hardware_interop.py#L158) · [tests/test_operator_flows.py:64](tests/test_operator_flows.py#L64) |
-| COM、标定、使能及存零 | [pages.py:279](control_arm/pages.py#L279) 从 `records.py` 按场景、臂和设备筛选档案，并提交连接、标定加载、确认和使能。标定页填写轴映射、限位和软件零位 | [runtime.py:292](control_arm/runtime.py#L292) 核验场景档案和板卡身份，加载标定时检查存零基准。[h7.py:45](control_arm/backend/dm_motor_serial/h7.py#L45) 解码 Flash 报告，[runtime.py:518](control_arm/runtime.py#L518) 验证单臂参考并由 `records.py` 写档。[runtime.py:396](control_arm/runtime.py#L396) 检查使能前置条件。逐关节和 PSO 由 [runtime.py:1069](control_arm/runtime.py#L1069) 采样轨迹 → [hardware.py:113](control_arm/hardware.py#L113) 按标定编码并校验身份和反馈 → `backend/dm_motor_serial/__init__.py` 收发 USART → [firmware/main.c:585](firmware/main.c#L585) 执行经审查的指令。应答和时标反馈经 `h7.py`、`runtime.py` 更新姿态与硬件页状态。[tests/test_operator_flows.py:64](tests/test_operator_flows.py#L64) 验证既有档案、使能和重连。 |
+| 达妙 H7 实时姿态 | [pages.py:279](control_arm/pages.py#L279) 选择 COM 并连接，[model.py:32](control_arm/model.py#L32) 为内置实机 `arm4` 加载横装基座。 | [hardware.py:231](control_arm/hardware.py#L231) 串口线程接收 `0x81` 或 `0x84` 并读取 `0x83` → [runtime.py:1022](control_arm/runtime.py#L1022) 用零偏和极性将七轴反馈写入 MuJoCo 关节坐标并计算 FK → [viewport.py:101](control_arm/viewport.py#L101) 渲染，[app.py:407](control_arm/app.py#L407) 显示同步状态。原版回包与关节几何核对见 [tests/test_hardware_interop.py:286](tests/test_hardware_interop.py#L286)。 |
+| 达妙 H7 板卡标定 | [pages.py:456](control_arm/pages.py#L456) 读取 Flash、采集下垂零位、翻转极性或编辑软限位 → [runtime.py:590](control_arm/runtime.py#L590) 核验板卡与反馈。 | [h7.py:63](control_arm/backend/dm_motor_serial/h7.py#L63) 编码指令 → [hardware.py:187](control_arm/hardware.py#L187) 发送并等待 ACK → [main.c:770](firmware/main.c#L770) 处理并由 `arm_kin_dyn.c` 保存 Flash → [h7.py:102](control_arm/backend/dm_motor_serial/h7.py#L102) 校验回包 → `runtime.py` 应用板卡零偏、极性和限位，视口更新，标定页显示结果。[tests/test_operator_flows.py:64](tests/test_operator_flows.py#L64) |
+| 工作台档案、使能及电机存零 | [pages.py:279](control_arm/pages.py#L279) 加载或保存运动标定，确认零位、使能或存零。标定页支持两点采样及限位记录。 | [runtime.py:491](control_arm/runtime.py#L491) 将模型姿态与实际电机角配对，[runtime.py:513](control_arm/runtime.py#L513) 校验手动档案，[runtime.py:636](control_arm/runtime.py#L636) 从板卡保存 H7 运动档案，`records.py` 写入本地版本。逐关节与 PSO 共用 [runtime.py:253](control_arm/runtime.py#L253) 的有效限位，`hardware.py` 编码位置参考，`h7.py` 解析回读，`runtime.py` 更新硬件和关节页。 |
 | 模型导入、组装、分组和 TCP | [pages.py:665](control_arm/pages.py#L665) 模型页，`assembly_editor.py` 装配编辑，`joint_editor.py` 控制组 | `assembly.py` 编译组件树，`model.py` 管理 MJCF/URDF、控制组与 TCP 版本，`compatibility.py` 检查兼容性，`records.py` 写档。预览由 `viewport.py` 绘制，显式加载由 `runtime.py` 事务切换。 |
 | 总览、监测、档案与导出 | [app.py:52](control_arm/app.py#L52) 总览和状态， [pages.py:593](control_arm/pages.py#L593) 曲线和导出 | [runtime.py:1148](control_arm/runtime.py#L1148) 生成快照与遥测，`widgets.py` 缓存显示数据，`records.py` 按会话保存档案与 CSV/JSON。 |
 
@@ -130,7 +131,8 @@
 | PSO 停止搜索 / 接受 / 到达 | 2 mm / 8 mm / 10 mm，位姿接受与到达均为 5° | 接受和到达的位置门限加上 `max(点到根部距离 − 根部到 TCP 几何外半径, 0)`。到达还需关节速度不超过 0.07 rad/s 且连续驻留 0.25 s。场景碰撞、轴限位、反馈及姿态门限继续生效。[control_arm/backend/dual_arm_control.py:38](control_arm/backend/dual_arm_control.py#L38) · [control_arm/spatial.py:46](control_arm/spatial.py#L46) · [control_arm/runtime.py:1024](control_arm/runtime.py#L1024) |
 | PSO 可达外半径 | 启动时按当前铰链链和所选 TCP 计算，内置双臂夹爪尖端约 0.6261 m | 根部取首关节轴靠近第二关节轴的位置。链几何拟合 `REACH_FIT_STEPS=8`（正整数）、`REACH_FIT_EPS=1 µm`（正值）用于减小外半径上界。链不满足几何推导条件时用基础门限。[control_arm/spatial.py:31](control_arm/spatial.py#L31) |
 | 历史坐标 `FRAME_HISTORY_SAMPLES` / `FRAME_TIME_TOLERANCE_S` | 512 个样本 / 1 µs | 缓存建议 256–1024 个有效样本。增大可查询的时间跨度并增加内存。1 µs 用于容纳时刻文本舍入。 [control_arm/model.py:29](control_arm/model.py#L29) |
-| H7 新鲜度与租约 | 主机总年龄 200 ms，轴 CAN 年龄最多 150 ms，组内差 80 ms，板端租约 300 ms | 宿主链路故障时停止继续提交旧位置，阈值以实际端到端测量为准。 |
+| H7 反馈新鲜度与租约 | 主机年龄最多 200 ms。`0x84` 轴 CAN 年龄最多 150 ms，组内差最多 80 ms，板端租约 300 ms。`0x81` 使用 CAN 离线标志（原固件阈值 600 ms） | `h7.py` 处理状态。`0x81` 只驱动显示。`0x84` 还参与运动检查与停止。 |
+| 单臂下垂参考及安装 | J1–J7 分别为 `[-69, -88, 0, 0, 0, 0, 0]°`，关节倍率 1∶1。基座高 0.62 m，单位四元数 `(0.5, 0.5, 0.5, 0.5)` | 来自达妙网页与 CAD 基准，定义在 `hardware.py` 和 `model.py`，适用于内置 `arm4` 实机场景。实体安装变更时需重新核对。 |
 | 方向、倍率、电机限位、制动余量 | ±1、正实数、在 ±12.5 rad 的等效电机角内、余量必须大于 0° | 电机限位按方向和倍率换算为模型范围。每轴需有可用交集且包含用户零位，余量按设备实测填写。 |
 | 达妙 Flash 写入和回读 | 七轴静止阈值 0.025 rad/s，写入 ACK 等待 3 s，独立读取等待 0.14 s，下垂角回读偏差最多 2 电机° | 静止阈值在 `hardware.py`，时间和比对阈值在 `backend/dm_motor_serial/h7.py`，用于板卡维护。板端默认方向为 +1、零偏为 0°、未标定。限位范围与默认值见[板卡标定](#达妙-h7-板卡-flash-标定)。 |
 | 双目相机和感知球 | 1280×720，基线 0.12 m，球半径 0.13 m，初始球心 `(1.58, -0.09, 0.61) m` | 相机位置来自机身 MJCF。球半径须与几何模型和球心修正一致，黄色球的分类配置为 32 和 49。分辨率由配置决定并须在渲染缓冲范围内。[control_arm/backend/upper_body.xml:27](control_arm/backend/upper_body.xml#L27) · [control_arm/backend/tracker/scene.xml:4](control_arm/backend/tracker/scene.xml#L4) · [control_arm/backend/tracker/default.yaml:2](control_arm/backend/tracker/default.yaml#L2) |

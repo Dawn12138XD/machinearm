@@ -33,6 +33,7 @@ class SimulatedPort:
         self.enabled = [0] * 7
         self.ages_ms = [3]*7
         self.reply_uid = True
+        self.reply_feedback = True
         self.flash = pack("<B7b7f14h", 1, -1, *([1]*6), *([0.]*7), *([-600]*7), *([600]*7))
         self.inject_noise = False
         self.reject = None
@@ -53,12 +54,12 @@ class SimulatedPort:
         assert data[:2] == b"\xaa\x55" and len(data) == data[3]+5 and reduce(xor, data[2:]) == 0
         command, payload = data[2], data[4:-1]
         self.sent.append((command, payload))
-        if command == 0x30:
+        if command == 0x30 and self.reply_feedback:
             self.rx.extend(self.frame(0x81, self.feedback()))
         elif command == 0xF0:
             self.rx.extend(self.frame(0xF1, b""))
         elif command == 0x32:
-            if self.reply_uid:
+            if self.reply_uid and self.reply_feedback:
                 tail = pack("<7HI", *self.ages_ms, self.identity)
                 if self.inject_noise:
                     damaged = self.frame(0x84, payload + self.feedback([98.]*7) + tail)
@@ -67,8 +68,6 @@ class SimulatedPort:
                     self.rx.extend(self.frame(0x84, wrong_nonce + self.feedback([99.]*7) + tail))
                     self.rx.extend(self.frame(0x83, self.flash))
                 self.rx.extend(self.frame(0x84, payload + self.feedback() + tail))
-            else:
-                self.rx.extend(self.frame(0x81, self.feedback()))
         elif command in (0x18, 0x19):
             self.flash_command(command, payload)
         elif command in (0x02, 0x2A, 0x2B, 0x2C, 0x2D):
@@ -164,6 +163,9 @@ class TestHardwareInterop(unittest.TestCase):
         runtime.capture_board_hanging("arm")
         self.finish_flash(runtime, arm)
         self.assertEqual(runtime._board_report(arm).zero_deg[0], 5.)
+        runtime.tick()
+        np.testing.assert_allclose(np.rad2deg(runtime.snapshot().qpos[:7]), [-69., -88., 0., 0., 0., 0., 0.])
+        self.assertIsNone(arm.calibration)
         ref = runtime.import_board_calibration("arm", 2.)
         self.assertEqual(arm.calibration.m0[0], 5.)
         runtime.confirm_hardware("arm")
@@ -192,6 +194,11 @@ class TestHardwareInterop(unittest.TestCase):
         self.finish_flash(runtime, arm)
         self.assertEqual(runtime._board_report(arm).direction[0], 1)
         self.assertIsNone(arm.calibration)
+        self.assertTrue(runtime.snapshot().arms["arm"].flash_pose)
+        board.position[0] = 11.
+        self.assertTrue(wait_for(lambda: arm.serial.feedback.states[0].position_deg == 11.))
+        runtime.tick()
+        self.assertAlmostEqual(np.rad2deg(runtime.snapshot().qpos[0]), -63.)
         with self.assertRaisesRegex(ValueError, "重新导入"):
             runtime.load_calibration("arm", ref)
         commands = [(command, payload) for command, payload in board.sent if command in (0x18, 0x19)]
@@ -266,6 +273,8 @@ class TestHardwareInterop(unittest.TestCase):
         runtime.hardware_zero("arm", 0)
         self.assertTrue(wait_for(lambda: (0x2D, b"\x00") in board.sent))
         self.assertTrue(wait_for(lambda: arm.serial.feedback.valid_group(monotonic())))
+        runtime.tick()
+        self.assertFalse(runtime.snapshot().arms["arm"].flash_pose)
         with self.assertRaisesRegex(ValueError, "重新采集"):
             runtime.import_board_calibration("arm", 2.)
         runtime.capture_board_hanging("arm")
@@ -273,6 +282,65 @@ class TestHardwareInterop(unittest.TestCase):
         new = runtime.import_board_calibration("arm", 2.)
         self.assertNotEqual(new, ref)
         self.assertEqual(arm.calibration.zero_epoch, runtime._zero_epoch(arm))
+
+    def test_arm4_original_firmware_applies_hanging_mount_and_live_motor_mapping(self):
+        board = self.ports["COM801"]
+        board.reply_uid = False
+        board.flash = pack("<B7b7f14h", 1, -1, 1, -1, 1, -1, 1, -1,
+                           5., -3., 10., 0., 0., 1., -2., *([-120]*7), *([120]*7))
+        board.position = [5., -3., 10., 0., 0., 1., -2.]
+        runtime = Runtime("arm4", self.archive)
+        self.addCleanup(runtime.close)
+        simulation_mount = runtime.scene.model.body("base_link").quat.copy()
+        runtime.switch("arm4", "hardware")
+        runtime.connect("arm", "COM801")
+        arm = runtime.arms["arm"]
+        self.assertTrue(wait_for(lambda: runtime._board_report(arm) is not None))
+        runtime.tick()
+        view = runtime.snapshot()
+        np.testing.assert_allclose(np.rad2deg(view.qpos[:7]), [-69., -88., 0., 0., 0., 0., 0.])
+        # Web panel arm4 URDF J7 origin in Z-up world, at the hanging zero.
+        np.testing.assert_allclose(view.arms["arm"].tcp, [.133776, -.035048, .159607], atol=2e-6)
+        self.assertIn("0x81 只读", view.arms["arm"].pose_status)
+        self.assertIsNone(view.frames)
+        self.assertFalse(arm.complete_feedback)
+        self.assertEqual(self.archive.list("calibrations"), [])
+        with self.assertRaisesRegex(ValueError, "达妙网页"):
+            runtime.enable("arm", True, 0)
+        with self.assertRaisesRegex(ValueError, "登记"):
+            runtime.capture_board_hanging("arm")
+
+        board.position = [8., 9., 14., -6., 5., 8., 1.]
+        self.assertTrue(wait_for(lambda: arm.serial.feedback.states[1].position_deg == 9.))
+        runtime.tick()
+        moved = runtime.snapshot().qpos.copy()
+        np.testing.assert_allclose(np.rad2deg(moved[:7]), [-72., -76., -4., -6., -5., 7., -3.])
+        np.testing.assert_allclose(runtime.tcp(arm)[:3, 3], [.227751, -.036624, .167323], atol=2e-6)
+        board.enabled[1], board.position[1] = 0x0F, 0.
+        self.assertTrue(wait_for(lambda: arm.serial.feedback.states[1].state == 0x0F))
+        runtime.tick()
+        self.assertIn("部分同步 6/7", runtime.snapshot().arms["arm"].pose_status)
+        self.assertIsNone(runtime.tcp(arm))
+        self.assertEqual(runtime.data.qpos[1], moved[1])
+        board.reply_feedback = False
+        runtime.tick(now=arm.serial.feedback.at + .21)
+        self.assertIn("反馈过期", runtime.snapshot().arms["arm"].pose_status)
+        np.testing.assert_array_equal(runtime.data.qpos, moved)
+        self.assertTrue(all(cmd in (0x30, 0x32, 0x19) for cmd, _ in board.sent))
+
+        runtime.disconnect("arm", wait=True)
+        self.assertIsNone(runtime._board_report(arm))
+        fresh = self.ports["COM801"] = SimulatedPort(59)
+        fresh.reply_uid = False
+        fresh.flash = pack("<B7b7f14h", 0, *([1]*7), *([0.]*7), *([-600]*7), *([600]*7))
+        runtime.connect("arm", "COM801")
+        self.assertTrue(wait_for(lambda: runtime._board_report(arm) is not None))
+        runtime.tick()
+        self.assertFalse(runtime.snapshot().arms["arm"].flash_pose)
+        self.assertIsNone(runtime.tcp(arm))
+        np.testing.assert_array_equal(runtime.data.qpos, runtime.scene.default_q)
+        runtime.switch("arm4", "simulation")
+        np.testing.assert_array_equal(runtime.scene.model.body("base_link").quat, simulation_mount)
 
     def test_read_only_cli_queries_and_pings_through_framed_transport(self):
         board = self.ports["COM801"]

@@ -99,7 +99,7 @@ class TestOperatorFlows(unittest.TestCase):
         archive = Archive(Path(self.enterContext(TemporaryDirectory())))
         scene = Scene("arm4", archive)
         device, calibration = save_arm_profile(archive, scene, "arm", "h7-com11", "0000002A", "COM11")
-        save_arm_profile(archive, Scene("dual", archive), "left", "dual-left", "0000005B", "COM22")
+        _, dual_calibration = save_arm_profile(archive, Scene("dual", archive), "left", "dual-left", "0000005B", "COM22")
         board = SimulatedPort(42)
         board.position[0] = .5
         link = self.enterContext(patch("serial.Serial", return_value=board))
@@ -119,13 +119,13 @@ class TestOperatorFlows(unittest.TestCase):
         click("连接并读取反馈")
         self.wait_until(lambda: "当前连接只读" in hardware.state.text(), hardware.state.text)
         self.assertIsNone(window.worker.view.arms["arm"].calibration)
-        self.assertIn("未加载标定", window.pose_status.text())
+        self.assertIn("H7 Flash", window.pose_status.text())
         with patch("control_arm.pages.confirm", return_value=True):
             hardware.axis.setCurrentIndex(1)
             click("使能")
             self.wait_until(lambda: "确认实机标定" in window.notice_label.text(), window.notice_label.text)
             click("加载")
-            self.wait_until(lambda: "已同步" in window.pose_status.text(), window.pose_status.text)
+            self.wait_until(lambda: "已同步（实体轴）" in window.pose_status.text(), window.pose_status.text)
             self.assertFalse(any(cmd == 0x2B for cmd, _ in board.sent))
             click("确认本次零位")
             self.wait_until(lambda: window.worker.view.arms["arm"].confirmed, hardware.state.text)
@@ -143,6 +143,12 @@ class TestOperatorFlows(unittest.TestCase):
             click("使能")
             self.wait_until(lambda: "确认实机标定" in window.notice_label.text(), window.notice_label.text)
             self.assertFalse(any(cmd == 0x2B for cmd, _ in reopened.sent))
+        window.open_page("标定")
+        page = window.pages["标定"]
+        self.wait_until(page.flash_use.isEnabled, page.flash_status.text)
+        T.QTest.mouseClick(page.flash_use, C.Qt.MouseButton.LeftButton)
+        self.wait_until(lambda: "H7 Flash" in window.pose_status.text(), window.pose_status.text)
+        self.assertCountEqual(archive.list("calibrations"), [calibration, dual_calibration])
 
     def test_dual_hardware_draws_both_arms_and_marks_unavailable_poses(self):
         archive = Archive(Path(self.enterContext(TemporaryDirectory())))
@@ -219,10 +225,18 @@ class TestOperatorFlows(unittest.TestCase):
         hardware.connect()
         self.wait_until(lambda: hardware.raw.item(0, 1) is not None
                         and hardware.raw.item(0, 1).text() == "0.50", lambda: hardware.state.text())
+        self.wait_until(lambda: "H7 Flash" in window.pose_status.text(), window.pose_status.text)
+        self.assertIsNone(window.worker.view.arms[group].calibration)
+        np.testing.assert_allclose(np.rad2deg(window.worker.view.qpos[:7]), [-69.5, -88., 0., 0., 0., 0., 0.])
+        window.open_page("关节")
+        self.wait_until(lambda: "电机 0.50°" in entry.values.text(), entry.values.text)
+        self.assertFalse(entry.goal.isEnabled())
+        window.open_page("硬件")
         window.group_call("register_device", "h7-qt")
         self.wait_until(lambda: hardware.device.currentData() is not None, lambda: hardware.state.text())
         import_button = next(b for b in hardware.findChildren(W.QPushButton)
-                             if b.text() == "导入达妙 Flash 标定")
+                             if b.text() == "保存 H7 运动标定")
+        self.wait_until(import_button.isEnabled, hardware.state.text)
         with patch.object(W.QInputDialog, "getDouble", return_value=(2., True)):
             T.QTest.mouseClick(import_button, C.Qt.MouseButton.LeftButton)
         self.wait_until(lambda: hardware.calib.currentData() is not None, lambda: hardware.state.text())
@@ -230,6 +244,31 @@ class TestOperatorFlows(unittest.TestCase):
         self.wait_until(lambda: "电机 0.50°" in entry.values.text(), lambda: entry.values.text())
         self.assertIn("-0.50°", entry.values.text())
         self.assertTrue(all(cmd in (0x32, 0x19) for cmd, _ in board.sent))
+
+    def test_original_h7_window_displays_model_and_reloads_flash_without_board_id(self):
+        folder = self.enterContext(TemporaryDirectory())
+        board = SimulatedPort(42)
+        board.reply_uid = False
+        board.position[0] = 2.5
+        self.enterContext(patch("serial.Serial", return_value=board))
+        window = Window("arm4", mode="hardware", page="硬件", archive=Archive(Path(folder)),
+                        restore_workspace=False)
+        self.addCleanup(window.close)
+        window.show()
+        hardware = window.pages["硬件"]
+        hardware.port.setEditText("COM801")
+        hardware.connect()
+        self.wait_until(lambda: "0x81 只读" in window.pose_status.text(), window.pose_status.text)
+        self.wait_until(lambda: "达妙网页操作" in hardware.state.text(), hardware.state.text)
+        np.testing.assert_allclose(np.rad2deg(window.worker.view.qpos[:7]), [-71.5, -88., 0., 0., 0., 0., 0.])
+        window.open_page("标定")
+        page = window.pages["标定"]
+        self.wait_until(page.flash_read.isEnabled, page.flash_status.text)
+        self.assertFalse(page.flash_capture.isEnabled())
+        self.assertFalse(page.flash_flip.isEnabled())
+        T.QTest.mouseClick(page.flash_read, C.Qt.MouseButton.LeftButton)
+        self.wait_until(lambda: "已收到板卡回读" in page.flash_status.text(), page.flash_status.text)
+        self.assertTrue(all(cmd in (0x30, 0x32, 0x19) for cmd, _ in board.sent))
 
     def test_single_arm_hardware_pso_uses_dragged_manual_target(self):
         archive = Archive(Path(self.enterContext(TemporaryDirectory())))

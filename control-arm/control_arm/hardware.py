@@ -1,7 +1,8 @@
-"""H7 serial feedback -> age-checked snapshots -> model angles.
+"""h7.py feedback and Flash report -> runtime.py display and motion checks.
 q_ref -> calibration and float32 guards -> latest mailbox -> H7 ACK.
 runtime.py Flash request -> serial owner -> h7.py ACK/readback -> Future.
 
+Legacy 0x81 and Flash can drive the arm4 display. Motion uses timed 0x84.
 Calibration: q0 radians, motor angles degrees, speed rad/s, margin radians.
 SerialArm: one owner for each COM port. Feedback is immutable.
 POLL=.04 s, MAX_AGE=.20 s, COMMAND_AGE=.16 s, ACK_WAIT=.14 s.
@@ -31,6 +32,11 @@ MOTOR_ACCEL_MAX = 3.5
 STILL = .025  # rad/s, reported motor coordinates
 # arm_kin_dyn.c applies these CAD angles at the measured hanging reference.
 H7_HANGING_Q0_DEG = (-69., -88., 0., 0., 0., 0., 0.)
+H7_HANGING_Q0_RAD = tuple(np.deg2rad(H7_HANGING_Q0_DEG))
+
+
+def motor_to_model(m, q0, m0, multiplier):
+    return q0 + np.deg2rad(m-m0)/multiplier
 
 
 @dataclass(frozen=True)
@@ -55,7 +61,7 @@ class Calibration:
         return np.asarray(self.direction) * self.ratio
 
     def to_model(self, m, slot):
-        return self.q0[slot] + np.deg2rad(m-self.m0[slot])/self.multiplier[slot]
+        return motor_to_model(m, self.q0[slot], self.m0[slot], self.multiplier[slot])
 
     def to_motor(self, q, slot):
         return self.m0[slot] + np.rad2deg((q-self.q0[slot])*self.multiplier[slot])
@@ -184,12 +190,12 @@ class SerialArm:
             with self._lock:
                 if self._end.is_set() or ticket != self._generation:
                     raise ValueError("Flash 操作已取消，请重新读取后重试")
-                if not identified:
-                    raise ValueError("Flash 操作需要身份匹配的 H7 反馈")
+                if sample is None or (self.expected_identity and not identified):
+                    raise ValueError("请等待当前连接的 H7 反馈，核对设备档案")
                 if command is not None:
-                    if (not sample.valid_group(monotonic()) or any(
+                    if (not identified or not sample.valid_group(monotonic()) or any(
                             s.state != 0 or abs(s.velocity_rad_s) > STILL for s in sample.states)):
-                        raise ValueError("写入 Flash 前须七轴失能、静止并有新鲜反馈")
+                        raise ValueError("写入 Flash 前须身份匹配、七轴失能静止并有新鲜 CAN 反馈")
                     if self.board_calibration != (sample.identity, before):
                         raise ValueError("Flash 配置已变化，请重新读取")
                     if command == SET_SOFT_LIMITS:
@@ -224,14 +230,14 @@ class SerialArm:
 
     def _run(self):
         reader = FeedbackReader()
-        queried_calibration = False
+        calibration_identity = object()
         try:
             with self._transport(self.port) as link:
                 while not self._end.is_set():
                     started = monotonic()
                     sample = reader.read(link)
-                    if sample is not None and sample.identity is not None and not queried_calibration:
-                        queried_calibration = True
+                    if sample is not None and sample.identity != calibration_identity:
+                        calibration_identity = sample.identity
                         try:
                             report = read_board_calibration(link)
                         except (TimeoutError, ValueError, CommandRejectedError):
@@ -245,7 +251,7 @@ class SerialArm:
                     if sample is None:
                         self.status = "等待状态反馈，运动锁定"
                     elif sample.ages is None:
-                        self.status = "旧版 0x81 角度只读，运动锁定"
+                        self.status = "原版 H7 · 0x81 反馈 · 只读，运动锁定"
                     else:
                         self.status = "已连接" if sample.valid_group(monotonic()) else "等待有效 CAN 反馈"
                     identified = (sample is not None and sample.identity is not None
@@ -293,10 +299,10 @@ class SerialArm:
                                         link.send(GUARDED_ENABLE, bytes([slot]))
                                     link.wait_for_ack(GUARDED_ENABLE, .42)
                         else:
-                            # Board support remains independent of newer timed feedback.
-                            for slot in slots:
-                                cmd = link.set_enabled(False, slot)
-                                link.wait_for_ack(cmd, .25)
+                            if identified:
+                                for slot in slots:
+                                    cmd = link.set_enabled(False, slot)
+                                    link.wait_for_ack(cmd, .25)
                     elif entry and identified:
                         at, ticket, positions = entry
                         now = monotonic()
