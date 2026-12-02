@@ -152,7 +152,7 @@ class TestJointControl(unittest.TestCase):
         self.assertEqual(self.commands(), [])
         self.enable()
         self.assertEqual(self.commands(), [0x2B])
-        self.assertEqual(win.rows[self.LEFT].target_text.text(), "2.000° · 跟随")
+        self.assertEqual(win.rows[self.LEFT].target_text.text(), "2.000°")
         self.assertFalse(win.rows[self.LEFT].actual.isEnabled())
         self.assertEqual(win.rows[self.LEFT].target.minimum(), win.rows[self.LEFT].actual.minimum())
         self.assertEqual(win.state("left").joints[self.LEFT].bounds, (-30., 30.))
@@ -196,7 +196,7 @@ class TestJointControl(unittest.TestCase):
         left_state = win.state("left").joints[self.LEFT]
         self.assertFalse(left_state.fresh)
         self.assertEqual(left_state.actual, 0.)
-        self.assertEqual(left_state.target, left_state.actual)
+        self.assertIsNone(left_state.target)
         self.assertFalse(left_state.commanded)
         self.assertNotIn(0x02, self.commands())
         self.assertNotIn(0x2A, self.commands()[self.commands().index(0x2C):])
@@ -212,7 +212,8 @@ class TestJointControl(unittest.TestCase):
         board.position[0] = 4.
         self.connect(1)
         self.wait(lambda: "Flash 限位已读" in self.win.enable_status.text()
-                  and self.win.rows[self.LEFT].target_text.text() == "4.000° · 跟随")
+                  and self.win.rows[self.LEFT].actual_text.text().startswith("4.000°"))
+        self.assertEqual(self.win.rows[self.LEFT].target_text.text(), "—")
         self.assertTrue(self.win.enable_button.isEnabled())
         self.assertFalse(self.win.rows[self.LEFT].target.isEnabled())
         self.assertIn("0x81", self.win.enable_status.text())
@@ -302,7 +303,7 @@ class TestJointControl(unittest.TestCase):
         motion = [(cmd, payload) for cmd, payload in board.sent if cmd not in self.QUERY]
         self.assertEqual(motion, [(0x01, b"\x02")])
         self.assertEqual(board.enabled, [0, 0, 1, 0, 0, 0, 0])
-        self.assertEqual(self.win.rows[self.LEFT].target_text.text(), "2.000° · 跟随")
+        self.assertEqual(self.win.rows[self.LEFT].target_text.text(), "2.000°")
         self.win.rows[self.LEFT].target.setValue(5000)
         self.wait(lambda: (0x10, pack("<Bf", 2, -10.)) in board.sent)
         board.position[2] = -8.
@@ -382,7 +383,7 @@ class TestJointControl(unittest.TestCase):
         self.assertNotIn(0x2A, self.commands())
         self.assertFalse(self.win.state("left").joints[self.LEFT].commanded)
 
-    def test_unedited_axes_follow_and_only_explicit_targets_are_sent(self):
+    def test_unedited_axes_do_not_follow_and_only_explicit_targets_are_sent(self):
         win = self.win
         other = "left_joint2"
         board = self.boards["COM801"]
@@ -393,20 +394,25 @@ class TestJointControl(unittest.TestCase):
         file.save("left", "limits", device, file.arms["left"]["limits"][2] |
                   {other: (2, MotorLimits(-35., 35., 1.))})
         self.connect(1)
-        self.wait(lambda: win.rows[other].target_text.text() == "0.000° · 跟随")
+        self.wait(lambda: win.rows[other].actual_text.text().startswith("0.000°"))
         self.assertFalse(win.rows[other].target.isEnabled())
+        self.assertEqual(win.rows[other].target_text.text(), "—")
         board.position[1] = 2.
-        self.wait(lambda: win.rows[other].target.value() == 2000)
+        self.wait(lambda: win.rows[other].actual.value() == 2000)
+        self.assertEqual(win.rows[other].target_text.text(), "—")
         self.assertEqual(self.commands(), [])
         self.enable()
+        self.wait(lambda: win.rows[other].target.value() == 2000)
         board.position[1] = 3.
-        self.wait(lambda: win.rows[other].target.value() == 3000)
+        self.wait(lambda: win.rows[other].actual.value() == 3000)
+        self.assertEqual(win.rows[other].target.value(), 2000)
         self.assertNotIn(0x2A, self.commands())
 
         win.rows[self.LEFT].target.setValue(6000)
         self.wait(lambda: 0x2A in self.commands())
         board.position[1] = 4.
-        self.wait(lambda: win.rows[other].target.value() == 4000)
+        self.wait(lambda: win.rows[other].actual.value() == 4000)
+        self.assertEqual(win.rows[other].target.value(), 2000)
         self.assertFalse(win.state("left").joints[other].commanded)
         self.assertEqual({payload[0] for cmd, payload in board.sent if cmd == 0x2A}, {1})
 

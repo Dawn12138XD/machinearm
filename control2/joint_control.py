@@ -62,7 +62,7 @@ class ArmControl:
             for key in self.mapping} if limits and limits[0] == self.device else {}
         self.bounds = {}
         self.effective_keys = set()
-        self.actual, self.targets = {}, {}
+        self.actual, self.targets, self.initial_targets = {}, {}, {}
         self.board = None
         self.board_error = None
         self.phase, self.status = "idle", "等待反馈"
@@ -112,7 +112,8 @@ class ArmControl:
                 status = "反馈过期或无效"
             else:
                 status = "等待有效反馈" if row else "未安装或未标定"
-            joints[key] = JointState(actual, self.targets.get(key, actual), bounds, state is not None,
+            target = self.targets.get(key, self.initial_targets.get(key)) if self.phase == "active" else None
+            joints[key] = JointState(actual, target, bounds, state is not None,
                                      state.state == 1 if state else None, status, key in self.targets,
                                      self.phase == "active" and key in self.bounds and state is not None
                                      and state.state == 1)
@@ -282,6 +283,7 @@ class ArmControl:
                 and self._inside_board(sample, slots) and self._inside()):
             raise ValueError("使能前要求匹配板卡、位置在允许范围内、轴失能且静止")
         self.targets.clear()
+        self.initial_targets.clear()
         self.curve = None
         self.attempted.clear()
         self.remaining = list(slots)
@@ -308,6 +310,7 @@ class ArmControl:
             self.phase = "enabling"
         elif self._valid(sample, now, slots, expected=1, still=True):
             if self.bounds:
+                self.initial_targets = {key: self.actual[key] for key in self.bounds if key in self.actual}
                 self.phase, self.status = "active", "使能已确认，可拖动目标滑块"
             else:
                 self.phase, self.status = "enabled_only", "使能已确认 · 目标滑块锁定"
@@ -355,6 +358,7 @@ class ArmControl:
 
     def _start_stop(self, wire, now):
         self.targets.clear()
+        self.initial_targets.clear()
         self.curve = None
         if not self.verified_connection:
             raise ValueError("无法确认板卡身份，未发送失能")
@@ -398,6 +402,7 @@ class ArmControl:
 
     def _fault(self, wire, reason):
         self.targets.clear()
+        self.initial_targets.clear()
         self.curve = None
         self.phase, self.status = "locked", reason
         if self.attempted and self.verified_connection and self.bounds:
