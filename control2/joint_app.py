@@ -103,7 +103,7 @@ class JointWindow(W.QMainWindow):
         editor = W.QVBoxLayout(pane)
         self.controls_title = W.QLabel(objectName="section")
         editor.addWidget(self.controls_title)
-        hint = W.QLabel("设角前，目标和实际均跟随回读。无有效上位机限幅时按板端 Flash 与模型行程交集限位。可编辑时拖动滑块或按方向键提交目标。",
+        hint = W.QLabel("使能后拖动滑块或按方向键移动目标角度以控制电机。无有效上位机限幅时按板端 Flash 与模型行程交集限位。",
                         wordWrap=True, objectName="hint")
         editor.addWidget(hint)
         self.scroll = W.QScrollArea(widgetResizable=True)
