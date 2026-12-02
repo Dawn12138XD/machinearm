@@ -251,7 +251,7 @@ class SerialArm:
                     if sample is None:
                         self.status = "等待状态反馈，运动锁定"
                     elif sample.ages is None:
-                        self.status = "原版 H7 · 0x81 反馈 · 只读，运动锁定"
+                        self.status = "0x81 反馈 · 只读，运动锁定"
                     else:
                         self.status = "已连接" if sample.valid_group(monotonic()) else "等待有效 CAN 反馈"
                     identified = (sample is not None and sample.identity is not None

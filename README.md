@@ -32,7 +32,7 @@
 
 从 `control-arm/start.bat` 选 **4 → 1** 进入 `arm4` 单臂实机。在硬件页选实际 COM 并连接。原版 H7 的 `0x81` 反馈支持查看原始角与三维姿态。带身份和 CAN 年龄的 `0x84` 支持工作台运动。需要运动时，连接并核验设备档案，加载已有标定或保存 H7 运动标定，再确认零位、使能所需轴并提交目标。选 **4 → 2** 或 **1 → 3** 进入 `arm4_final_gripper` 双臂实机，分别加载两臂标定，双臂运动使用两侧新鲜反馈。[control-arm/start.bat:90](control-arm/start.bat#L90) · [实机操作说明](control-arm/README.md#实机连接标定与存零) · [固件协议](control-arm/firmware/README.md#串口协议)
 
-在「标定 → 达妙 H7 板卡 Flash 标定」查看当前下垂零偏、极性和逐轴软限位。使用 `0x84` 的板卡可在登记后从工作台写入标定，等待 ACK 和匹配回读，确认三维模型已更新。原版 H7 继续由达妙网页写入，关闭网页串口后在工作台重新连接读取。[H7 操作](control-arm/README.md#达妙-h7-板卡-flash-标定) · [H7 数据流](control-arm/README.md#数据流与实现)
+在「标定 → 达妙 H7 板卡 Flash 标定」查看当前下垂零偏、极性和逐轴软限位。使用 `0x84` 的板卡可在登记后从工作台写入标定，等待 ACK 和匹配回读，确认三维模型已更新。原版 H7 继续由达妙网页写入，关闭网页串口后在工作台重新连接读取。部分轴反馈无效时，视口列出轴号，硬件表标记 CAN 离线。[H7 操作](control-arm/README.md#达妙-h7-板卡-flash-标定) · [H7 数据流](control-arm/README.md#数据流与实现)
 
 单臂实机加载现有标定并同步姿态后，进入「空间 → PSO → 手动 XYZ／目标球」。拖动蓝球会同步更新 XYZ。确认零位、使能所需轴并点「开始跟踪」后，继续拖球可在线更新实体臂的目标。反馈过期时停止跟踪，恢复同步后需重新开始。[单臂实机拖球](control-arm/README.md#pso-目标球与双目框选) · [control-arm/control_arm/runtime.py:751](control-arm/control_arm/runtime.py#L751)
 

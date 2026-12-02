@@ -268,6 +268,11 @@ class TestOperatorFlows(unittest.TestCase):
         self.assertFalse(page.flash_flip.isEnabled())
         T.QTest.mouseClick(page.flash_read, C.Qt.MouseButton.LeftButton)
         self.wait_until(lambda: "已收到板卡回读" in page.flash_status.text(), page.flash_status.text)
+        board.enabled[1], board.enabled[6] = 0x0F, 0x0F
+        window.open_page("硬件")
+        self.wait_until(lambda: hardware.raw.item(1, 5).text() == "CAN 离线", hardware.state.text)
+        self.assertEqual(hardware.raw.item(1, 1).text(), "—")
+        self.wait_until(lambda: "部分同步 5/7 轴（J2、J7" in window.pose_status.text(), window.pose_status.text)
         self.assertTrue(all(cmd in (0x30, 0x32, 0x19) for cmd, _ in board.sent))
 
     def test_single_arm_hardware_pso_uses_dragged_manual_target(self):

@@ -11,6 +11,7 @@ from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 from .backend.arm4_models import VARIANTS
 from .assembly_editor import AssemblyEditor
 from .backend.dm_motor_serial import list_serial_ports
+from .backend.dm_motor_serial.h7 import CAN_OFFLINE
 from .hardware import legacy_seed
 from .joint_editor import JointEditor
 from .model import GROUP_LABELS, import_model
@@ -387,8 +388,8 @@ class HardwarePage(Page):
                                        and not arm.flash_busy and view.preview_group is None))
         hint = "选择 COM 后点击「连接并读取反馈」。已标定的单臂会自动同步姿态。"
         if arm.legacy_feedback:
-            hint = ("原版 H7：选择「新设备／只读」后重新连接。" if arm.device else
-                    "原版 H7 可查看三维姿态。下垂零位、方向与电机控制请在达妙网页操作。")
+            hint = ("若持续只有 0x81，请选择「新设备／只读」后重新连接。" if arm.device else
+                    "0x81 用于查看三维姿态。使用原版 H7 时，下垂零位、方向与电机控制请在达妙网页操作。")
         elif arm.identity:
             if not arm.device:
                 hint = "当前连接只读。需要运动时，请选择已有档案重新连接，或登记当前板卡。"
@@ -403,10 +404,14 @@ class HardwarePage(Page):
                            f"{arm.status}\n{hint}")
         for i in range(7):
             state = arm.raw[i] if i < len(arm.raw) else None
-            fields = (f"J{i+1}", *((
-                f"{state.position_deg:.2f}", f"{state.velocity_rad_s:.3f}", f"{state.torque_nm:.2f}",
-                f"{state.mos_temp}/{state.coil_temp}", str(state.state)) if state else ("—",)*5))
-            for j, value in enumerate(fields):
+            if state is None:
+                fields = ("—",)*5
+            elif state.state == CAN_OFFLINE:
+                fields = ("—",)*4 + ("CAN 离线",)
+            else:
+                fields = (f"{state.position_deg:.2f}", f"{state.velocity_rad_s:.3f}", f"{state.torque_nm:.2f}",
+                          f"{state.mos_temp}/{state.coil_temp}", str(state.state))
+            for j, value in enumerate((f"J{i+1}", *fields)):
                 cell = self.raw.item(i, j)
                 if cell is None:
                     self.raw.setItem(i, j, W.QTableWidgetItem(value))
@@ -579,7 +584,7 @@ class CalibrationPage(Page):
         flash_state = ("已标定" if board.calibrated else "板卡尚未标定") if board else "等待板卡 Flash 回读"
         source = ("已保存的 H7 运动标定" if arm.calibration.board_reference else "手动标定档案") if arm.calibration else (
             "板卡 Flash 实时映射" if arm.flash_pose else "等待姿态映射")
-        hint = ("原版 H7 使用达妙网页修改 Flash。" if arm.legacy_feedback else
+        hint = ("当前为 0x81 只读反馈。原版 H7 使用达妙网页修改 Flash。" if arm.legacy_feedback else
                 "登记当前板卡后可写入 Flash。" if connected and not arm.device else "")
         self.flash_status.setText(f"板卡 {arm.identity or '—'} · {flash_state} · {source}\n{arm.status}"
                                   + (f"\n{hint}" if hint else ""))
@@ -605,7 +610,7 @@ class CalibrationPage(Page):
         self.was_preview = active
         for i in range(7):
             state = arm.raw[i] if i < len(arm.raw) else None
-            text = f"{state.position_deg:.2f}" if state else "—"
+            text = f"{state.position_deg:.2f}" if state and state.state != CAN_OFFLINE else "—"
             self.table.item(i, 1).setText(text)
 
     def show_flash_axis(self):

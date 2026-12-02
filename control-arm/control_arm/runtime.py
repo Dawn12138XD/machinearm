@@ -1010,7 +1010,9 @@ class Runtime:
             axes = sum(j.motor is not None for j in arm.axes)
             if current == axes:
                 return "轴间反馈时间差过大，整臂姿态未同步"
-            return f"部分同步 {current}/{axes} 轴（其余显示最后有效角或初始角）"
+            missing = "、".join(f"J{j.motor+1}" for j, angle in zip(arm.axes, q)
+                               if j.motor is not None and not np.isfinite(angle))
+            return f"部分同步 {current}/{axes} 轴（{missing} 反馈无效，显示最后有效角或初始角）"
         if had_pose and arm.raw:
             return "反馈过期或无效，保留最后有效角"
         if arm.raw and not arm.calibration and not flash_pose:
