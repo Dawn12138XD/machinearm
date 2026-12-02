@@ -83,7 +83,7 @@ class TestJointControl(unittest.TestCase):
         self.assertEqual(self.commands(), [])
         self.enable()
         self.assertEqual(self.commands(), [0x2B])
-        self.assertEqual(win.rows[self.LEFT].target_text.text(), "2.000°")
+        self.assertEqual(win.rows[self.LEFT].target_text.text(), "2.000° · 跟随")
         self.assertFalse(win.rows[self.LEFT].actual.isEnabled())
         self.assertEqual(win.rows[self.LEFT].target.minimum(), win.rows[self.LEFT].actual.minimum())
         self.assertEqual(win.state("left").joints[self.LEFT].bounds, (-30., 30.))
@@ -127,7 +127,8 @@ class TestJointControl(unittest.TestCase):
         left_state = win.state("left").joints[self.LEFT]
         self.assertFalse(left_state.fresh)
         self.assertEqual(left_state.actual, 0.)
-        self.assertIsNone(left_state.target)
+        self.assertEqual(left_state.target, left_state.actual)
+        self.assertFalse(left_state.commanded)
         self.assertNotIn(0x02, self.commands())
         self.assertNotIn(0x2A, self.commands()[self.commands().index(0x2C):])
 
@@ -137,10 +138,15 @@ class TestJointControl(unittest.TestCase):
         self.assertFalse(self.win.enable_button.isEnabled())
         self.assertEqual(self.commands("COM802"), [])
         self.win.connect_button.click()
+        self.win.file.save("left", "mapping", "usb:COM801", {self.LEFT: (1, Mapping(0., 0., 1))})
         self.boards["COM801"].reply_uid = False
+        self.boards["COM801"].position[0] = 4.
         self.connect(1)
-        self.wait(lambda: "0x81" in self.win.links["left"].link.read.status)
+        self.wait(lambda: self.win.rows[self.LEFT].target_text.text() == "4.000° · 跟随")
         self.assertFalse(self.win.enable_button.isEnabled())
+        self.assertIn("0x84", self.win.enable_status.text())
+        self.assertIn("映射验证", self.win.enable_status.text())
+        self.assertIn("安全余量", self.win.enable_status.text())
         self.assertEqual(self.commands(), [])
 
     def test_enable_ack_failure_never_unlocks_targets(self):
@@ -153,4 +159,39 @@ class TestJointControl(unittest.TestCase):
         self.assertFalse(self.win.rows[self.LEFT].target.isEnabled())
         self.assertEqual(self.commands()[:2], [0x2B, 0x2C])
         self.assertNotIn(0x2A, self.commands())
-        self.assertIsNone(self.win.state("left").joints[self.LEFT].target)
+        self.assertFalse(self.win.state("left").joints[self.LEFT].commanded)
+
+    def test_unedited_axes_follow_and_only_explicit_targets_are_sent(self):
+        win = self.win
+        other = "left_joint2"
+        board = self.boards["COM801"]
+        file = win.file
+        device = "h7:0000002A"
+        file.save("left", "mapping", device, file.arms["left"]["mapping"][2] |
+                  {other: (2, Mapping(0., 0., 1, verified=True))})
+        file.save("left", "limits", device, file.arms["left"]["limits"][2] |
+                  {other: (2, MotorLimits(-35., 35., 1.))})
+        self.connect(1)
+        self.wait(lambda: win.rows[other].target_text.text() == "0.000° · 跟随")
+        self.assertFalse(win.rows[other].target.isEnabled())
+        board.position[1] = 2.
+        self.wait(lambda: win.rows[other].target.value() == 2000)
+        self.assertEqual(self.commands(), [])
+        self.enable()
+        board.position[1] = 3.
+        self.wait(lambda: win.rows[other].target.value() == 3000)
+        self.assertNotIn(0x2A, self.commands())
+
+        win.rows[self.LEFT].target.setValue(6000)
+        self.wait(lambda: 0x2A in self.commands())
+        board.position[1] = 4.
+        self.wait(lambda: win.rows[other].target.value() == 4000)
+        self.assertFalse(win.state("left").joints[other].commanded)
+        self.assertEqual({payload[0] for cmd, payload in board.sent if cmd == 0x2A}, {1})
+
+        win.rows[other].target.setValue(5000)
+        self.wait(lambda: any(cmd == 0x2A and payload[0] == 3 for cmd, payload in board.sent))
+        snapshot = win.state("left").joints
+        self.assertEqual(snapshot[self.LEFT].target, 6.)
+        self.assertEqual(snapshot[other].target, 5.)
+        self.assertTrue(snapshot[other].commanded)

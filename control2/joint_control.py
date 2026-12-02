@@ -31,6 +31,8 @@ class JointState:
     fresh: bool
     enabled: bool | None
     status: str
+    commanded: bool
+    editable: bool
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,7 @@ class ArmSnapshot:
     can_enable: bool
     can_disable: bool
     joints: object
+    enable_hint: str
 
 
 class ArmControl:
@@ -72,15 +75,16 @@ class ArmControl:
         with self._lock:
             allowed = {"enable": self.snapshot.can_enable, "disable": self.snapshot.can_disable}.get(action)
             if self._intent is not None or not allowed:
-                raise ValueError("当前反馈或设备状态不满足操作条件")
+                reason = self.snapshot.enable_hint if action == "enable" else "当前反馈或设备状态不满足失能条件"
+                raise ValueError("已有操作正在处理" if self._intent is not None else reason)
             self._intent = action
             self._pending.clear()
 
     def target(self, key, value):
         with self._lock:
             state = self.snapshot.joints[key]
-            if (self._intent is not None or self.snapshot.phase != "active" or state.target is None
-                    or not state.fresh or not isfinite(value) or not state.bounds[0] <= value <= state.bounds[1]):
+            if (self._intent is not None or not state.editable or not isfinite(value)
+                    or not state.bounds[0] <= value <= state.bounds[1]):
                 raise ValueError("目标超出有效关节限位，或当前轴无法运动")
             self._pending[key] = value
 
@@ -103,40 +107,59 @@ class ArmControl:
                 status = "反馈过期或无效"
             else:
                 status = "等待有效反馈" if row else "未安装或未标定"
-            joints[key] = JointState(actual, self.targets.get(key), bounds, state is not None,
-                                     state.state == 1 if state else None, status)
-        slots = self._slots()
-        can_enable = bool(timed and self._valid(sample, now, slots, expected=0, still=True)
-                          and self._inside() and self.phase in ("idle", "locked"))
+            joints[key] = JointState(actual, self.targets.get(key, actual), bounds, state is not None,
+                                     state.state == 1 if state else None, status, key in self.targets,
+                                     self.phase == "active" and key in self.bounds and state is not None
+                                     and state.state == 1)
+        blockers = self._enable_blockers(sample, matching, now)
+        can_enable = not blockers and self.phase in ("idle", "locked")
         can_disable = bool(self.verified_connection and (self.attempted or (timed and
                            any(sample.valid(now, slot) and sample.states[slot].state == 1
                                for slot in self._stop_slots())))
                            and self.phase not in ("hold", "settle", "disable", "confirm"))
         status = self.status
         if self.phase == "idle":
-            if not self.device:
-                status = "缺少本臂标定"
-            elif not sample:
-                status = "等待有效反馈"
-            elif not matching:
-                status = "板卡身份与标定不符"
-            elif not timed:
-                status = "0x81 只读反馈"
-            elif self.board is None:
-                status = "Flash 限位未读到，等待重试"
-            elif not slots:
-                status = "缺少匹配且已验证的运动限位"
-            else:
-                observed = [sample.states[slot].state for slot in slots if sample.valid(now, slot)]
-                if 1 in observed:
-                    status = "检测到硬件使能，支持后可失能"
-                elif not self._valid(sample, now, slots):
-                    status = "等待全部运动轴的有效 CAN 反馈"
-                elif not self._inside():
-                    status = "实测角超出有效范围"
-                else:
-                    status = "已失能" if can_enable else "等待运动轴静止"
-        return ArmSnapshot(self.phase, status, can_enable, can_disable, MappingProxyType(joints))
+            status = ("0x81 只读反馈" if sample and sample.ages is None else
+                      blockers[0] if blockers else "已失能 · 可使能")
+        if self.phase in ("idle", "locked"):
+            hint = "；".join(blockers) if blockers else "校验通过，可使能当前臂"
+        else:
+            hint = status
+        return ArmSnapshot(self.phase, status, can_enable, can_disable, MappingProxyType(joints), hint)
+
+    def _enable_blockers(self, sample, matching, now):
+        reasons = []
+        if sample is None:
+            reasons.append("等待有效反馈")
+        elif sample.ages is None:
+            reasons.append("当前仅收到 0x81，只读回读。使能需要支持 0x84 和受保护指令的 H7 固件")
+        if not self.mapping:
+            reasons.append("当前臂没有姿态映射，请先在标定页保存")
+        elif sample is not None and not matching:
+            reasons.append("板卡身份与标定不符，请核对所选臂和 COM，或重新绑定后重连")
+        if self.mapping and not any(self.calibrated.values()):
+            if not any(ref.verified for _, ref in self.mapping.values()):
+                reasons.append("请先完成并确认映射验证")
+            reasons.append("请为运动轴保存匹配的上下限和安全余量")
+        if sample is None or sample.ages is None or not matching:
+            return reasons
+        if self.board is None:
+            reasons.append("尚未读到 Flash 软限位，程序会重试")
+            return reasons
+        slots = self._slots()
+        if not slots:
+            if any(self.calibrated.values()):
+                reasons.append("标定有效限位与板端软限位没有可用交集")
+        elif not self._valid(sample, now, slots):
+            invalid = [f"ID {slot+1}" for slot in slots if feedback_axis(sample, slot+1, now) is None]
+            reasons.append(f"以下运动轴无有效 CAN 反馈：{', '.join(invalid)}" if invalid else "运动轴的 CAN 回读时间差过大")
+        elif any(sample.states[slot].state == 1 for slot in slots):
+            reasons.append("检测到硬件已使能。支撑实体后可先执行「保持后失能」")
+        elif not self._inside():
+            reasons.append("实测角超出有效范围，请核对当前位置和标定")
+        elif not self._valid(sample, now, slots, still=True):
+            reasons.append("等待运动轴静止")
+        return reasons
 
     def _slots(self):
         return tuple(self.mapping[key][0] - 1 for key in self.bounds)
@@ -232,7 +255,6 @@ class ArmControl:
             wire.enable(slot, self._lock, self._ordinary_allowed)
             self.phase = "enabling"
         elif self._valid(sample, now, slots, expected=1, still=True):
-            self.targets = {key: self.actual[key] for key in self.bounds}
             self.phase, self.status = "active", "使能已确认，可拖动目标滑块"
 
     def _ordinary_allowed(self):
@@ -244,18 +266,20 @@ class ArmControl:
             raise ValueError("反馈失效、故障或实际角越界，已撤销目标")
         if not pending and self.curve is None:
             return
-        keys = tuple(self.bounds)
+        goal = self.targets | pending
+        keys = tuple(key for key in self.bounds if key in goal)
+        commanded_slots = tuple(self.mapping[key][0]-1 for key in keys)
         actual = np.radians([self.actual[key] for key in keys])
         scales = np.asarray([m.direction*m.ratio for _, m in (self.mapping[key] for key in keys)])
-        if self.curve is None:
-            v = np.array([sample.states[slot].velocity_rad_s for slot in slots]) / scales
-            start = Reference(actual, v, np.zeros_like(v))
-        else:
-            start = self.curve.sample(now-self.curve_at)
+        velocity = np.array([sample.states[slot].velocity_rad_s for slot in commanded_slots]) / scales
+        start = Reference(actual.copy(), velocity, np.zeros_like(velocity))
+        if self.curve is not None:
+            previous = self.curve.sample(now-self.curve_at)
+            indices = [i for i, key in enumerate(keys) if key in self.targets]
+            start.q[indices], start.v[indices], start.a[indices] = previous.q, previous.v, previous.a
         if np.any(np.abs(start.q-actual) > FOLLOW_ERROR):
             raise ValueError("实测角与执行参考偏差过大")
         if pending:
-            goal = self.targets | pending
             lower, upper = np.radians([self.bounds[key] for key in keys]).T
             velocity = np.minimum(MODEL_SPEED, MOTOR_SPEED_MAX/abs(scales))
             acceleration = np.minimum(MODEL_ACCEL, MOTOR_ACCEL_MAX/abs(scales))
@@ -268,7 +292,7 @@ class ArmControl:
             raise ValueError("发送参考前反馈已过期")
         ref = self.curve.sample(at-self.curve_at).q
         positions = {slot: self.mapping[key][1].to_motor(degrees(q))
-                     for key, slot, q in zip(keys, slots, ref, strict=True)}
+                     for key, slot, q in zip(keys, commanded_slots, ref, strict=True)}
         if any(not self.board.min_deg[slot] <= value <= self.board.max_deg[slot]
                for slot, value in positions.items()):
             raise ValueError("电机参考越出板载限位")

@@ -80,6 +80,8 @@ class JointWindow(W.QMainWindow):
         content.addLayout(bar)
         self.arm_states = W.QLabel(wordWrap=True, objectName="notice")
         content.addWidget(self.arm_states)
+        self.enable_status = W.QLabel(wordWrap=True, objectName="hint")
+        content.addWidget(self.enable_status)
 
         split = W.QSplitter(HORIZONTAL)
         content.addWidget(split, 1)
@@ -101,7 +103,7 @@ class JointWindow(W.QMainWindow):
         editor = W.QVBoxLayout(pane)
         self.controls_title = W.QLabel(objectName="section")
         editor.addWidget(self.controls_title)
-        hint = W.QLabel("连接对应板卡后点使能。确认状态后拖动目标滑块即提交；实际滑块随反馈更新。",
+        hint = W.QLabel("设角前，目标和实际均跟随回读。使能后拖动目标滑块，即提交该轴的手动目标。",
                         wordWrap=True, objectName="hint")
         editor.addWidget(hint)
         self.scroll = W.QScrollArea(widgetResizable=True)
@@ -277,11 +279,14 @@ class JointWindow(W.QMainWindow):
         state = entry.control.snapshot
         if entry.link and not entry.link.read.status.startswith("串口故障"):
             if entry.link.read.sample is None:
-                return replace(state, status=entry.link.read.status)
+                return replace(state, status=entry.link.read.status, can_enable=False,
+                               enable_hint=f"{entry.link.read.status}。{state.enable_hint}")
             return state
         message = entry.link.read.status if entry.link else "串口未连接"
         return replace(state, phase="offline", status=message, can_enable=False, can_disable=False,
-                       joints={key: replace(axis, target=None, fresh=False, enabled=None,
+                       enable_hint=message if entry.link else "选择对应 COM 后连接，程序将核验使能条件",
+                       joints={key: replace(axis, target=axis.actual, fresh=False, enabled=None,
+                                            commanded=False, editable=False,
                                             status="断开 · 保留上次角度" if axis.actual is not None else axis.status)
                                for key, axis in state.joints.items()})
 
@@ -294,6 +299,8 @@ class JointWindow(W.QMainWindow):
                                     else "断开" if entry.link else "连接")
         self.enable_button.setEnabled(state.can_enable)
         self.disable_button.setEnabled(state.can_disable)
+        self.enable_status.setText(f"当前臂使能 · {state.enable_hint}")
+        self.enable_button.setToolTip(state.enable_hint)
         self.arm_states.setText("　 | 　".join(
             f"{GROUP_LABELS.get(g, g)}  {s.status}  · 有效反馈 {sum(j.fresh for j in s.joints.values())}"
             f"  · 使能反馈 {sum(j.enabled is True for j in s.joints.values())}"
@@ -303,7 +310,7 @@ class JointWindow(W.QMainWindow):
             drafts.clear()
         for key, row in self.rows.items():
             joint = state.joints[key]
-            if key in drafts and drafts[key] == joint.target:
+            if key in drafts and joint.commanded and drafts[key] == joint.target:
                 drafts.pop(key)
             target = drafts.get(key, joint.target)
             lo, hi = joint.bounds
@@ -312,12 +319,14 @@ class JointWindow(W.QMainWindow):
                 with C.QSignalBlocker(slider):
                     slider.setRange(low, max(low, high))
                     slider.setValue(round(value*ANGLE_SCALE) if value is not None else low)
+                known = value is not None
+                if slider.property("known") != known:
+                    slider.setProperty("known", known)
+                    slider.setStyleSheet("" if known else UNKNOWN_SLIDER)
             actual_known = joint.actual is not None
-            if row.actual.property("known") != actual_known:
-                row.actual.setProperty("known", actual_known)
-                row.actual.setStyleSheet("" if actual_known else UNKNOWN_SLIDER)
-            row.target.setEnabled(state.phase == "active" and joint.fresh and joint.target is not None and low < high)
-            row.target_text.setText(f"{target:.3f}°" if target is not None else "—")
+            row.target.setEnabled(joint.editable and low < high)
+            suffix = "" if joint.commanded or key in drafts else " · 跟随" if joint.fresh else " · 保留"
+            row.target_text.setText(f"{target:.3f}°{suffix}" if target is not None else "—")
             row.actual_text.setText(f"{joint.actual:.3f}° · {joint.status}" if actual_known else
                                     "无 H7 反馈" if row.model_only else joint.status)
             effective = key in entry.control.bounds
