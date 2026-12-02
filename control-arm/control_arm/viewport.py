@@ -52,6 +52,7 @@ class Viewport(W.QLabel):
         self.space_active = False
         self.collision_overlay = False
         self.highlight_joint = None
+        self.highlight_bodies = frozenset()
         self.drag_axis = VIEW_MODE
         self.drag = self.previous = self.render_key = None
         self.selected_ball = None
@@ -140,6 +141,8 @@ class Viewport(W.QLabel):
                 geom.rgba[:] = 0
             elif geom.objid in collision_geoms:
                 geom.rgba[:] = [1., .40, .09, .52]
+            elif model.geom_bodyid[geom.objid] in self.highlight_bodies:
+                geom.rgba[:3] = .52 * geom.rgba[:3] + .48 * np.array([.15, .64, 1.])
             if model.geom_bodyid[geom.objid] == highlight_body:
                 geom.rgba[:] = [1., .76, .15, 1.]
         if highlight is not None:
