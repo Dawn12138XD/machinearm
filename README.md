@@ -14,6 +14,8 @@
 | Control2 实机关节角度控制 | 双击 [control2/start.bat:27](control2/start.bat#L27) 选 **1**，或从工作台选 **8**／**4 → 3**。分别连接两臂。没有有效上位机限幅时按板端 Flash 与模型行程交集限位，仍可使能并拖动目标滑块；完成标定后保留并优先使用上位机有效限幅。 [Control2 数据流与实现](control2/README.md#数据流与实现) |
 | 模型、档案和导出 | 模型页导入 MJCF/URDF，编辑组件树、控制组和固定 TCP，按采样时刻查询坐标。选择版本可先核验文件、模型、设备及算法兼容性，然后显式加载。监测输出带会话和单位的 CSV/JSON，加载场景会保存前一会话的曲线缓冲。 [工作台装配操作](control-arm/README.md#组件树装配) · [control-arm/control_arm/model.py:241](control-arm/control_arm/model.py#L241) · [control-arm/control_arm/compatibility.py:57](control-arm/control_arm/compatibility.py#L57) |
 
+Control2 的一次性 XYZ 点位执行接入方案见 [PSO 空间点位控制软件设计](control2/PSO空间点位控制软件设计.md)。
+
 工作台的界面、算法、状态与执行文件按功能列在 [Control Arm 数据流与实现](control-arm/README.md#数据流与实现)。鼠标按键、PSO 开始及双目框选顺序见 [PSO 目标球与双目框选](control-arm/README.md#pso-目标球与双目框选)。
 
 Control2 在默认双臂夹爪场景中可用原版达妙 H7 逐轴控制。已保存匹配的设备和电机 ID 时，即使上位机限幅尚未完成，也可从菜单 **1** 连接后使能，按板端 Flash 软限位与模型行程交集限位并拖动目标滑块。从菜单 **2** 验证映射并保存本地上下限和安全余量，失能并释放串口后从菜单 **1** 重连，已保存的限幅会保留并优先用于位置控制。原版使用 USB 序列号匹配档案、`0x81` 反馈和 `0x01` 使能，扩展版使用 `0x84` 反馈和受保护指令。实机串口可用诊断入口核对心跳、状态、Flash 与逐轴命令的拒绝应答。[control2/h7_link.py:51](control2/h7_link.py#L51) · [Control2 数据流与实现](control2/README.md#数据流与实现) · [实机发送和应答核验](control2/README.md#实机发送和应答核验)

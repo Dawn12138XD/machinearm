@@ -27,6 +27,8 @@
 
 ## 数据流与实现
 
+拟接入的一次性 XYZ 点位执行沿用本节控制链路，接口与验收定义见 [PSO 空间点位控制软件设计](PSO空间点位控制软件设计.md)。
+
 | 功能 | 实际文件交接 |
 | --- | --- |
 | 场景与视口 | [start.bat:27](start.bat#L27) → [__main__.py:6](__main__.py#L6) 选控制或标定 → [scene_view.py:22](scene_view.py#L22) 调用 `control_arm/model.py`，加载 `backend/upper_body.xml` 和 `models/arm4/arm4_final_gripper.xml` → `control_arm/viewport.py` 渲染。标定页可用手动预览，控制页把真实角快照同时发给实际滑块和三维正向运动学。 |
