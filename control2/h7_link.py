@@ -138,13 +138,14 @@ class H7Commands:
     def _ordinary(self, command, send, lock, allowed, timeout, deadline=float("inf")):
         with lock:
             if self.stop.is_set() or not allowed():
-                return
+                return False
             if monotonic() > deadline:
                 raise TimeoutError("发送参考前反馈已过期")
             if self.legacy:
                 self.link.discard_input()
             send()
         self.link.wait_for_ack(command, timeout)
+        return True
 
     def enable(self, slot, lock, allowed):
         if self.legacy:
@@ -160,14 +161,21 @@ class H7Commands:
                 self.link.discard_input()
             self.link.wait_for_ack(self.link.set_enabled(False, slot), DISABLE_ACK_WAIT)
 
-    def reference(self, positions, lock, allowed, sample):
+    def reference(self, positions, lock, allowed, sample, acknowledged):
         if self.legacy:
             for slot, angle in positions.items():
-                self._ordinary(POSITION_JOINT, lambda: self.link.send_joint_position_deg(slot, angle),
-                               lock, allowed, ACK_WAIT, sample.at + MAX_AGE)
+                if not self._ordinary(POSITION_JOINT, lambda: self.link.send_joint_position_deg(slot, angle),
+                                      lock, allowed, ACK_WAIT, sample.at + MAX_AGE):
+                    return False
+                acknowledged(slot)
         else:
-            self._ordinary(GUARDED_POSITION, lambda: self.link.send(GUARDED_POSITION, guarded_payload(positions)),
-                           lock, allowed, ACK_WAIT)
+            if not self._ordinary(GUARDED_POSITION,
+                                  lambda: self.link.send(GUARDED_POSITION, guarded_payload(positions)),
+                                  lock, allowed, ACK_WAIT):
+                return False
+            for slot in positions:
+                acknowledged(slot)
+        return True
 
 
 def feedback_axis(sample, motor, now):

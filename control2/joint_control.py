@@ -1,10 +1,13 @@
 """joint_app.py enable + pose_calibration.py axis IDs + h7_link.py feedback
     -> ArmControl board checks -> h7_link.py enable -> enabled_only / active.
-joint_app.py targets + pose_calibration.py motion bounds -> active only
-    -> control_arm/trajectory.py quintic -> h7_link.py -> feedback / ArmSnapshot.
+joint_app.py latest targets + pose_calibration.py motion bounds
+    -> control_arm/trajectory.py quintic -> h7_link.py ACKs -> ArmSnapshot.
+Feedback error -> hold / locked -> explicit resume + stationary feedback -> active.
 
 ArmControl is owned by the H7 polling thread. The UI posts the newest value per
 axis or an interlock request and reads immutable snapshots.
+curve_time is acknowledged trajectory time in seconds. sent_positions holds
+the last acknowledged model angle in degrees for each commanded axis.
 """
 from dataclasses import dataclass
 from math import degrees, isfinite, radians
@@ -17,7 +20,7 @@ import numpy as np
 from control_arm.hardware import MOTOR_ACCEL_MAX, MOTOR_SPEED_MAX
 from control_arm.trajectory import Reference, plan
 
-from .h7_link import STILL_RAD_S, feedback_axis
+from .h7_link import POLL_SECONDS, STILL_RAD_S, feedback_axis
 
 MODEL_SPEED, MODEL_ACCEL, MODEL_JERK = .35, .75, 12.  # rad/s, rad/s², rad/s³
 FOLLOW_ERROR = .20  # rad from the executed model reference
@@ -45,6 +48,7 @@ class ArmSnapshot:
     position_ready: bool
     joints: object
     enable_hint: str
+    can_resume: bool = False
 
 
 class ArmControl:
@@ -71,6 +75,10 @@ class ArmControl:
         self.remaining = []
         self._offline_stopping = ()
         self.curve = None
+        self.curve_time = 0.
+        self.reference_at = None
+        self.sent_positions = {}
+        self.retarget = {}
         self._settled_at = None
         self._deadline = 0.
         self._lock = Lock()
@@ -80,9 +88,11 @@ class ArmControl:
 
     def request(self, action):
         with self._lock:
-            allowed = {"enable": self.snapshot.can_enable, "disable": self.snapshot.can_disable}.get(action)
+            allowed = {"enable": self.snapshot.can_enable, "disable": self.snapshot.can_disable,
+                       "resume": self.snapshot.can_resume}.get(action)
             if self._intent is not None or not allowed:
-                reason = self.snapshot.enable_hint if action == "enable" else "当前反馈或设备状态不满足失能条件"
+                reason = ("当前反馈或设备状态不满足失能条件" if action == "disable"
+                          else self.snapshot.enable_hint)
                 raise ValueError("已有操作正在处理" if self._intent is not None else reason)
             self._intent = action
             self._pending.clear()
@@ -90,7 +100,7 @@ class ArmControl:
     def target(self, key, value):
         with self._lock:
             state = self.snapshot.joints[key]
-            if (self._intent is not None or not state.editable or not isfinite(value)
+            if (self.phase != "active" or self._intent is not None or not state.editable or not isfinite(value)
                     or not state.bounds[0] <= value <= state.bounds[1]):
                 raise ValueError("目标超出有效关节限位，或当前轴无法运动")
             self._pending[key] = value
@@ -113,13 +123,15 @@ class ArmControl:
                 status = "反馈过期或无效"
             else:
                 status = "等待有效反馈" if row else "未安装或未标定"
-            target = self.targets.get(key, self.initial_targets.get(key)) if self.phase == "active" else None
+            target = (self.retarget.get(key, self.targets.get(key, self.initial_targets.get(key)))
+                      if self.phase == "active" else None)
             joints[key] = JointState(actual, target, bounds, state is not None,
                                      state.state == 1 if state else None, status, key in self.targets,
                                      self.phase == "active" and key in self.bounds and state is not None
                                      and state.state == 1)
         blockers = self._enable_blockers(sample, matching, now)
         can_enable = not blockers and self.phase in ("idle", "locked")
+        can_resume = self.phase == "locked" and self._resume_ready(sample, matching, now)
         can_check_stop = sample is not None and (sample.ages is not None or self.board is not None)
         can_disable = bool(self.verified_connection and (self.attempted or
                            (can_check_stop and any(j.enabled for j in joints.values())))
@@ -134,13 +146,22 @@ class ArmControl:
             ready_status = "校验通过，可仅使能 · 目标滑块锁定"
         if self.phase == "idle":
             status = blockers[0] if blockers else ready_status
-        hint = ("；".join(blockers) or ready_status) if self.phase in ("idle", "locked") else status
+        hint = ("；".join(blockers) or ready_status) if self.phase == "idle" else status
+        if self.phase == "locked":
+            hint += (" · 可点击「恢复目标控制」，从实测角重新输入目标" if can_resume else
+                     " · 恢复需本次会话使能的轴反馈有效、角度在限位内且静止")
         if matching and self.board is not None and self.mapping and not all_effective:
             hint += " · " + self._position_blocker()
         protocol = "H7 原版 0x81 · " if sample and sample.ages is None else ""
         flash = "Flash 限位已读 · " if matching and self.board is not None else ""
         return ArmSnapshot(self.phase, status, can_enable, can_disable, bool(self.bounds), MappingProxyType(joints),
-                           protocol + flash + hint)
+                           protocol + flash + hint, can_resume)
+
+    def _resume_ready(self, sample, matching, now):
+        slots = self._slots()
+        return (matching and self.verified_connection and bool(slots)
+                and set(slots) == self.attempted and self._valid(sample, now, slots, expected=1, still=True)
+                and self._inside() and self._inside_board(sample, slots))
 
     def _position_blocker(self):
         if any(self.calibrated.values()) and not self.bounds:
@@ -261,12 +282,24 @@ class ArmControl:
                 self._start_stop(wire, sample, now)
             elif intent == "enable":
                 self._start_enable(sample, now)
+            elif intent == "resume":
+                if not self._resume_ready(sample, identity == self.device, now):
+                    raise ValueError("恢复条件已变化，请核对反馈后重试")
+                wire.hold(self._slots(), self.board)
+                self._hold_at = monotonic()
+                self._deadline = self._hold_at + STOP_TIMEOUT
+                self.phase, self.status = "resume", "保持已应答，等待新鲜静止反馈"
             if self.phase in ("enable", "enabling"):
                 self._enable(wire, sample, now)
             elif self.phase in ("settle", "disable", "confirm"):
                 self._disable(wire, sample, now)
             elif self.phase == "active":
                 self._move(wire, sample, now, pending)
+            elif self.phase == "resume":
+                if now > self._deadline:
+                    raise ValueError("恢复超时，请检查各轴状态后重试")
+                if sample and sample.at >= self._hold_at and self._resume_ready(sample, identity == self.device, now):
+                    self._activate()
             elif self.phase == "enabled_only":
                 slots = tuple(self.attempted)
                 if not (self.verified_connection and self._valid(sample, now, slots, expected=1)
@@ -283,9 +316,8 @@ class ArmControl:
         if not (self.verified_connection and self._valid(sample, now, slots, expected=0, still=True)
                 and self._inside_board(sample, slots) and self._inside()):
             raise ValueError("使能前要求匹配板卡、位置在允许范围内、轴失能且静止")
-        self.targets.clear()
+        self._clear_motion()
         self.initial_targets.clear()
-        self.curve = None
         self.attempted.clear()
         self.remaining = list(slots)
         self._deadline = now + ENABLE_TIMEOUT
@@ -311,18 +343,31 @@ class ArmControl:
             self.phase = "enabling"
         elif self._valid(sample, now, slots, expected=1, still=True):
             if self.bounds:
-                self.initial_targets = {key: self.actual[key] for key in self.bounds if key in self.actual}
-                self.phase, self.status = "active", "使能已确认，可拖动目标滑块"
+                self._activate()
             else:
                 self.phase, self.status = "enabled_only", "使能已确认 · 目标滑块锁定"
 
     def _ordinary_allowed(self):
         return self._intent != "disable"
 
+    def _activate(self):
+        self.initial_targets = {key: self.actual[key] for key in self.bounds}
+        self.phase, self.status = "active", "使能已确认，可拖动目标滑块"
+
     def _move(self, wire, sample, now, pending):
         slots = self._slots()
         if not (self.verified_connection and self._valid(sample, now, slots, expected=1) and self._inside()):
             raise ValueError("反馈失效、故障或实际角越界，已撤销目标")
+        if any(abs(radians(self.actual[key] - sent)) > FOLLOW_ERROR
+               for key, sent in self.sent_positions.items()):
+            raise ValueError("实测角与执行参考偏差过大")
+        if self.retarget:
+            self.retarget.update(pending)
+            if now > self._deadline:
+                raise ValueError("改目标后等待静止超时")
+            if sample.at < self._hold_at or not self._valid(sample, now, slots, expected=1, still=True):
+                return
+            pending, self.retarget = self.retarget, {}
         if not pending and self.curve is None:
             return
         goal = self.targets | pending
@@ -333,37 +378,67 @@ class ArmControl:
         velocity = np.array([sample.states[slot].velocity_rad_s for slot in commanded_slots]) / scales
         start = Reference(actual.copy(), velocity, np.zeros_like(velocity))
         if self.curve is not None:
-            previous = self.curve.sample(now-self.curve_at)
+            previous = (self.curve.sample(self.curve_time) if self.curve_time < self.curve.duration
+                        else Reference.stationary(self.curve.sample(self.curve.duration).q))
             indices = [i for i, key in enumerate(keys) if key in self.targets]
             start.q[indices], start.v[indices], start.a[indices] = previous.q, previous.v, previous.a
-        if np.any(np.abs(start.q-actual) > FOLLOW_ERROR):
-            raise ValueError("实测角与执行参考偏差过大")
         if pending:
             lower, upper = np.radians([self.bounds[key] for key in keys]).T
             velocity = np.minimum(MODEL_SPEED, MOTOR_SPEED_MAX/abs(scales))
             acceleration = np.minimum(MODEL_ACCEL, MOTOR_ACCEL_MAX/abs(scales))
-            self.curve = plan(start, np.radians([goal[key] for key in keys]), lower, upper,
-                              velocity, acceleration, MODEL_JERK)
+            try:
+                curve = plan(start, np.radians([goal[key] for key in keys]), lower, upper,
+                             velocity, acceleration, MODEL_JERK)
+            except (ValueError, np.linalg.LinAlgError) as exc:
+                if self.curve is None or self.curve_time >= self.curve.duration:
+                    self.status = f"目标未执行，请调整后重试 · {exc}"
+                    return
+                # A reversal can be infeasible from the current derivatives.
+                # Cancel the old goal before waiting for a stationary restart.
+                wire.hold(commanded_slots, self.board)
+                self._clear_motion()
+                self.retarget = goal
+                self._hold_at = monotonic()
+                self._deadline = self._hold_at + STOP_TIMEOUT
+                self.status = "正在保持并等待静止，随后执行最新目标"
+                return
+            self.curve = curve
             self.targets = goal
-            self.curve_at = now
+            self.curve_time = 0.
+            self.reference_at = now
+            self.status = "正在跟踪最新目标"
         at = monotonic()
         if not self._valid(sample, at, slots, expected=1):
             return
-        ref = self.curve.sample(at-self.curve_at).q
-        positions = {slot: self.mapping[key][1].to_motor(degrees(q))
-                     for key, slot, q in zip(keys, commanded_slots, ref, strict=True)}
+        next_time = min(self.curve.duration, self.curve_time + min(now-self.reference_at, POLL_SECONDS))
+        self.reference_at = now
+        ref = self.curve.sample(next_time).q
+        model_positions = dict(zip(commanded_slots, map(degrees, ref), strict=True))
+        axis_keys = dict(zip(commanded_slots, keys, strict=True))
+        positions = {slot: self.mapping[key][1].to_motor(model_positions[slot])
+                     for slot, key in axis_keys.items()}
         if any(not self.board.min_deg[slot] <= value <= self.board.max_deg[slot]
                for slot, value in positions.items()):
             raise ValueError("电机参考越出板载限位")
+
+        def acknowledged(slot):
+            self.sent_positions[axis_keys[slot]] = model_positions[slot]
+
         try:
-            wire.reference(positions, self._lock, self._ordinary_allowed, sample)
+            if wire.reference(positions, self._lock, self._ordinary_allowed, sample, acknowledged):
+                self.curve_time = next_time
         except TimeoutError:
             return
 
-    def _start_stop(self, wire, sample, now):
+    def _clear_motion(self):
         self.targets.clear()
-        self.initial_targets.clear()
+        self.sent_positions.clear()
+        self.retarget.clear()
         self.curve = None
+
+    def _start_stop(self, wire, sample, now):
+        self._clear_motion()
+        self.initial_targets.clear()
         if not self.verified_connection:
             raise ValueError("无法确认板卡身份，未发送失能")
         stop_slots = self._stop_slots()
@@ -413,10 +488,11 @@ class ArmControl:
                     self.phase, self.status = "idle", "失能已确认"
 
     def _fault(self, wire, reason):
-        self.targets.clear()
+        with self._lock:
+            self.phase, self.status = "locked", reason
+            self._pending.clear()
+        self._clear_motion()
         self.initial_targets.clear()
-        self.curve = None
-        self.phase, self.status = "locked", reason
         if self.attempted and self.verified_connection and self.bounds:
             try:
                 wire.hold(self._stop_slots(), self.board)

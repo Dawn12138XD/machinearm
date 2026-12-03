@@ -36,6 +36,7 @@ class OriginalH7Port(SimulatedPort):
         self.reply_uid = False
         self.change_enable_state = True
         self.drop_enable_ack = False
+        self.follow_positions = False
 
     def write(self, data):
         if data == self.frame(0x02, b""):
@@ -54,8 +55,11 @@ class OriginalH7Port(SimulatedPort):
             if not self.drop_enable_ack:
                 self.rx.extend(self.frame(0x82, bytes([cmd, result])))
         elif cmd == 0x10:
-            slot, _ = unpack("<Bf", payload)
-            self.rx.extend(self.frame(0x82, bytes([cmd, int(not (slot < 7 and self.enabled[slot]))])))
+            slot, angle = unpack("<Bf", payload)
+            accepted = slot < 7 and self.enabled[slot]
+            if accepted and self.follow_positions:
+                self.position[slot] = angle
+            self.rx.extend(self.frame(0x82, bytes([cmd, int(not accepted)])))
         return count
 
 
@@ -200,6 +204,67 @@ class TestJointControl(unittest.TestCase):
         self.assertFalse(left_state.commanded)
         self.assertNotIn(0x02, self.commands())
         self.assertNotIn(0x2A, self.commands()[self.commands().index(0x2C):])
+
+    def test_reverse_target_during_motion_before_old_endpoint(self):
+        board = self.original_h7()
+        board.follow_positions = True
+        self.connect(1)
+        self.enable()
+        row = self.win.rows[self.LEFT]
+        row.target.setValue(18000)
+        self.wait(lambda: board.position[2] < -10.)
+        row.target.setValue(-3000)
+        self.wait(lambda: board.position[2] > 5.9)
+        writes = [unpack("<Bf", data)[1] for cmd, data in board.sent if cmd == 0x10]
+        self.assertGreater(min(writes), -35.9)
+        self.assertTrue(row.target.isEnabled())
+
+    def test_infeasible_retarget_cancels_old_curve_then_restarts(self):
+        from control2.joint_control import plan
+
+        board = self.original_h7()
+        board.follow_positions = True
+        self.connect(1)
+        self.enable()
+        row = self.win.rows[self.LEFT]
+        row.target.setValue(18000)
+        self.wait(lambda: board.position[2] < -10.)
+
+        def require_stationary_start(start, *args):
+            if start.v.any():
+                raise ValueError("simulated infeasible moving replan")
+            return plan(start, *args)
+
+        with patch("control2.joint_control.plan", side_effect=require_stationary_start):
+            row.target.setValue(-3000)
+            self.wait(lambda: board.position[2] > 5.9)
+        writes = [unpack("<Bf", data)[1] for cmd, data in board.sent if cmd == 0x10]
+        self.assertGreater(min(writes), -35.9)
+        self.assertTrue(row.target.isEnabled())
+
+    def test_feedback_lock_can_resume_without_power_cycle_or_replaying_target(self):
+        self.connect(1)
+        self.enable()
+        board = self.boards["COM801"]
+        row = self.win.rows[self.LEFT]
+        row.target.setValue(6000)
+        self.wait(lambda: 0x2A in self.commands())
+        board.reply_feedback = False
+        self.wait(lambda: row.target_text.text() == "已锁定")
+        self.assertFalse(row.target.isEnabled())
+        self.assertEqual(row.target.styleSheet(), "")
+        self.assertFalse(self.win.resume_button.isEnabled())
+        board.reply_feedback = True
+        self.wait(self.win.resume_button.isEnabled)
+        self.win.resume_button.click()
+        self.wait(row.target.isEnabled)
+        self.assertEqual(row.target_text.text(), "0.000°")
+        commands = self.commands()
+        self.assertEqual(commands.count(0x2B), 1)
+        self.assertNotIn(0x02, commands)
+        self.assertNotIn(0x2A, commands[commands.index(0x2C):])
+        row.target.setValue(-3000)
+        self.wait(lambda: self.commands().count(0x2A) > commands.count(0x2A))
 
     def test_wrong_board_blocks_and_legacy_can_enable_without_local_limits(self):
         self.connect(2)

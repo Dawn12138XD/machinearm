@@ -52,7 +52,7 @@ $$
 
 将电机上下限 $m_-,m_+$ 分别代入并排序得到区间 $[q_-,q_+]$。匹配同一设备与电机 ID、人工通过映射验证并填入模型侧安全余量 $\delta$ 后，计算 $[q_-+\delta,q_+-\delta]\cap[q_{\mathrm{MJCF,min}},q_{\mathrm{MJCF,max}}]$。仅保存包含 $q_0$ 且宽度大于零的有效输出范围。该公式适用于连续角度与线性独立传动。验证视图直接用换算后的角度更新正向运动学，超模型限位时如实显示并提示。[control2/pose_calibration.py:37](control2/pose_calibration.py#L37) · [control2/pose_calibration.py:208](control2/pose_calibration.py#L208)
 
-Control2 目标以模型度提交，转换为弧度交给五次规划。快速输入只保留各轴最新目标。使能前及未激活时目标不跟随实测；使能确认后目标滑块固定在使能瞬间的实测角且不再随反馈跳动，只有手动移动过的轴才会进入位置指令。首次规划从该轴实测状态起步，已有指令的轴从上一参考的 $(q,\dot q,\ddot q)$ 接续。按传动倍率 $r$ 约束模型速度和加速度，分别取 $\min(0.35,1.5/r)$ rad/s 与 $\min(0.75,3.5/r)$ rad/s²。规划使用已验证标定交集（或未标定时使用板端 Flash 软限位与模型行程交集），发送前将模型参考换算为电机度。反馈姿态经逆映射只用于实测显示及控制检查。[control2/joint_control.py:317](control2/joint_control.py#L317) · [control-arm/control_arm/trajectory.py:63](control-arm/control_arm/trajectory.py#L63)
+Control2 目标以模型度提交，转换为弧度交给五次规划。快速输入只保留各轴最新目标，运动中从已执行参考接续。接续无解时撤销旧轨迹并请求保持，等新鲜静止反馈后从实测角规划最新目标。轨迹时钟随串口应答推进，每组最多 50 ms。跟随误差按各轴最近已应答的参考计算。使能前及未激活时目标不跟随实测；使能确认后目标滑块固定在使能瞬间的实测角且不再随反馈跳动，只有手动移动过的轴才会进入位置指令。首次规划从该轴实测状态起步，已有指令的轴从上一参考的 $(q,\dot q,\ddot q)$ 接续。按传动倍率 $r$ 约束模型速度和加速度，分别取 $\min(0.35,1.5/r)$ rad/s 与 $\min(0.75,3.5/r)$ rad/s²。规划使用已验证标定交集（或未标定时使用板端 Flash 软限位与模型行程交集），发送前将模型参考换算为电机度。反馈姿态经逆映射只用于实测显示及控制检查。[control2/joint_control.py:357](control2/joint_control.py#L357) · [control-arm/control_arm/trajectory.py:63](control-arm/control_arm/trajectory.py#L63)
 
 ### 动力学、执行器和停止
 

@@ -49,7 +49,7 @@ class JointWindow(W.QMainWindow):
     def __init__(self, archive, name):
         super().__init__()
         self.archive, self.group = archive, None
-        self.links, self.rows, self.pending = {}, {}, {}
+        self.links, self.rows = {}, {}
         self.render_key = None
         self.setWindowTitle(TITLE)
         self.resize(1440, 900)
@@ -76,6 +76,7 @@ class JointWindow(W.QMainWindow):
         self.button(bar, "刷新串口", self.refresh_ports)
         self.connect_button = self.button(bar, "连接", self.toggle_link)
         self.enable_button = self.button(bar, "使能", lambda: self.request("enable"), primary=True)
+        self.resume_button = self.button(bar, "恢复目标控制", lambda: self.request("resume"))
         self.disable_button = self.button(bar, "保持后失能", lambda: self.request("disable"))
         content.addLayout(bar)
         self.arm_states = W.QLabel(wordWrap=True, objectName="notice")
@@ -103,7 +104,8 @@ class JointWindow(W.QMainWindow):
         editor = W.QVBoxLayout(pane)
         self.controls_title = W.QLabel(objectName="section")
         editor.addWidget(self.controls_title)
-        hint = W.QLabel("使能后拖动滑块或按方向键移动目标角度以控制电机。无有效上位机限幅时按板端 Flash 与模型行程交集限位。",
+        hint = W.QLabel("拖动或按方向键更新目标，运动中也可改。目标锁定时查看上方原因；"
+                        "原轴仍使能且静止后，可点击「恢复目标控制」再输入目标。",
                         wordWrap=True, objectName="hint")
         editor.addWidget(hint)
         self.scroll = W.QScrollArea(widgetResizable=True)
@@ -141,7 +143,6 @@ class JointWindow(W.QMainWindow):
     def set_scene(self, name):
         self.scene, self.file = load_scene(name, self.archive)
         self.links = {group: Connection(ArmControl(group, self.file)) for group in self.scene.groups}
-        self.pending = {group: {} for group in self.scene.groups}
         with C.QSignalBlocker(self.arm_choice):
             self.arm_choice.clear()
             for group in self.scene.groups:
@@ -181,6 +182,7 @@ class JointWindow(W.QMainWindow):
             name = joint.key.removeprefix(self.group + "_")
             model_only = self.scene.builtin and joint.motor is None and name == "joint8"
             target, actual = W.QSlider(HORIZONTAL), W.QSlider(HORIZONTAL)
+            target.setTracking(True)
             target.setAccessibleName(f"{name}目标角度")
             actual.setAccessibleName(f"{name}实际角度")
             actual.setEnabled(False)
@@ -262,7 +264,11 @@ class JointWindow(W.QMainWindow):
                 return
         try:
             self.links[self.group].control.request(action)
-            self.notice.setText("已提交使能请求。" if action == "enable" else "已撤销位置目标，等待静止后失能。")
+            self.notice.setText({
+                "enable": "已提交使能请求。",
+                "disable": "已撤销位置目标，等待静止后失能。",
+                "resume": "已请求恢复，等待保持应答和静止反馈。",
+            }[action])
             self.refresh_status()
         except ValueError as exc:
             self.notice.setText(str(exc))
@@ -271,7 +277,6 @@ class JointWindow(W.QMainWindow):
         value = tick / ANGLE_SCALE
         try:
             self.links[self.group].control.target(key, value)
-            self.pending[self.group][key] = value
         except ValueError as exc:
             self.notice.setText(str(exc))
 
@@ -281,11 +286,11 @@ class JointWindow(W.QMainWindow):
         state = entry.control.snapshot
         if entry.link and not entry.link.read.status.startswith("串口故障"):
             if entry.link.read.sample is None:
-                return replace(state, status=entry.link.read.status, can_enable=False,
+                return replace(state, status=entry.link.read.status, can_enable=False, can_resume=False,
                                enable_hint=f"{entry.link.read.status}。{state.enable_hint}")
             return state
         message = entry.link.read.status if entry.link else "串口未连接"
-        return replace(state, phase="offline", status=message, can_enable=False, can_disable=False,
+        return replace(state, phase="offline", status=message, can_enable=False, can_disable=False, can_resume=False,
                        enable_hint=message if entry.link else "选择对应 COM 后连接，程序将核验使能条件",
                        joints={key: replace(axis, target=None, fresh=False, enabled=None,
                                             commanded=False, editable=False,
@@ -301,6 +306,8 @@ class JointWindow(W.QMainWindow):
                                     else "断开" if entry.link else "连接")
         self.enable_button.setText("仅使能" if entry.link and not state.position_ready else "使能")
         self.enable_button.setEnabled(state.can_enable)
+        self.resume_button.setVisible(state.phase in ("locked", "resume"))
+        self.resume_button.setEnabled(state.can_resume)
         self.disable_button.setEnabled(state.can_disable)
         self.enable_status.setText(f"当前臂使能 · {state.enable_hint}")
         self.enable_button.setToolTip(state.enable_hint)
@@ -308,14 +315,9 @@ class JointWindow(W.QMainWindow):
             f"{GROUP_LABELS.get(g, g)}  {s.status}  · 有效反馈 {sum(j.fresh for j in s.joints.values())}"
             f"  · 使能反馈 {sum(j.enabled is True for j in s.joints.values())}"
             for g, s in snapshots.items()))
-        drafts = self.pending[self.group]
-        if state.phase != "active":
-            drafts.clear()
         for key, row in self.rows.items():
             joint = state.joints[key]
-            if key in drafts and joint.commanded and drafts[key] == joint.target:
-                drafts.pop(key)
-            target = drafts.get(key, joint.target)
+            target = joint.target
             lo, hi = joint.bounds
             low, high = ceil(ANGLE_SCALE*lo), floor(ANGLE_SCALE*hi)
             for slider, value in ((row.target, target), (row.actual, joint.actual)):
@@ -326,7 +328,7 @@ class JointWindow(W.QMainWindow):
                         slider.setRange(low, high_bound)
                     if not (slider is row.target and slider.isSliderDown()) and slider.value() != tick:
                         slider.setValue(tick)
-                known = value is not None
+                known = slider is row.target or value is not None
                 if slider.property("known") != known:
                     slider.setProperty("known", known)
                     slider.setStyleSheet("" if known else UNKNOWN_SLIDER)
@@ -334,7 +336,8 @@ class JointWindow(W.QMainWindow):
             can_drag = joint.editable and low < high
             row.target.setEnabled(can_drag)
             row.target.setCursor(C.Qt.CursorShape.PointingHandCursor if can_drag else C.Qt.CursorShape.ArrowCursor)
-            row.target_text.setText(f"{target:.3f}°" if target is not None else "—")
+            row.target_text.setText(f"{target:.3f}°" if target is not None else
+                                    "已锁定" if state.phase in ("locked", "resume") and not row.model_only else "—")
             row.actual_text.setText(f"{joint.actual:.3f}° · {joint.status}" if actual_known else
                                     "无 H7 反馈" if row.model_only else joint.status)
             effective = key in entry.control.effective_keys
