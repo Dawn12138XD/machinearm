@@ -18,7 +18,7 @@ echo === Control Arm 机械臂工作台 ===
 echo [1] 双臂 PSO 点位 - 选择连接方式，打开新平台空间控制页
 echo [2] PPO / SAC 策略 - 打开单臂仿真空间页，手动开始跟踪
 echo [3] 双目识别 - 打开仿真双目页面和左右 RGB，框选同一目标
-echo [4] 实机逐关节控制与标定 - 选单臂或双臂，打开硬件连接页
+echo [4] 实机连接与标定 - 查看工作台硬件页，或打开 Control2 关节控制
 echo [5] 独立强化学习训练 - 打开训练、评估与导出工具
 echo [6] 控制平台总览 - 打开纯仿真、关节控制与监测
 echo [7] 双臂姿态映射与电机限幅 - 打开 Control2 只读标定
@@ -95,9 +95,11 @@ goto done
 echo.
 echo [1] arm4 单臂实机 - 单台板卡，打开单臂硬件页
 echo [2] 双臂实机 - 打开 arm4_final_gripper 双臂硬件页，左右臂分别连接
+echo [3] 实机关节角度控制 - 打开与主菜单 8 相同的 Control2 界面
 echo [Q] 退出
-choice /c 12Q /n /m "实机模型 [1/2/Q]："
-if errorlevel 3 goto quit
+choice /c 123Q /n /m "实机入口 [1/2/3/Q]："
+if errorlevel 4 goto quit
+if errorlevel 3 goto control2_joint
 if errorlevel 2 goto dual_hardware
 if errorlevel 1 goto single_hardware
 goto quit
@@ -129,7 +131,7 @@ goto done
 :calibration
 echo 默认打开双臂夹爪模型。选臂和 COM 后点击连接，程序仅查询电机回读。
 echo 滑块调整模型预览。映射和限幅分别保存，状态与输出路径显示在界面底部。
-"%ARM_PYTHON%" -m control_arm.calibration_app %ARM_SMOKE%
+call "%~dp0..\control2\start.bat" calibration %ARM_SMOKE%
 goto done
 
 :control2_joint

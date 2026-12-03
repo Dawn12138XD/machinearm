@@ -11,7 +11,7 @@
 | 双目 | 菜单 **3** 打开双臂仿真。左侧三维视口显示相机和黄色感知球，右侧上下排列左右 RGB。框选并定位成功后显示同帧真值、解算坐标、差值范数、检测置信度和青色目标框。 [control-arm/control_arm/pages.py:1177](control-arm/control_arm/pages.py#L1177) |
 | 实机串口与标定 | 菜单 **4 → 1** 连接 COM 后，使用板卡 Flash 将已标定的单臂映射到三维视口。菜单 **4 → 2** 打开双臂，分别连接、加载各臂标定。菜单 **1 → 2** 查询七轴原始角。[标定数据流](control-arm/README.md#数据流与实现) |
 | Control2 姿态映射与限幅 | 双击 [control2/start.bat:31](control2/start.bat#L31) 选 **2**，或从工作台选 **7**。预览双臂夹爪，连接后只读回读，分别保存映射与限幅。 [Control2 数据流与实现](control2/README.md#数据流与实现) |
-| Control2 实机关节角度控制 | 双击 [control2/start.bat:27](control2/start.bat#L27) 选 **1**，或从工作台选 **8**。分别连接两臂。没有有效上位机限幅时按板端 Flash 与模型行程交集限位，仍可使能并拖动目标滑块；完成标定后保留并优先使用上位机有效限幅。 [Control2 数据流与实现](control2/README.md#数据流与实现) |
+| Control2 实机关节角度控制 | 双击 [control2/start.bat:27](control2/start.bat#L27) 选 **1**，或从工作台选 **8**／**4 → 3**。分别连接两臂。没有有效上位机限幅时按板端 Flash 与模型行程交集限位，仍可使能并拖动目标滑块；完成标定后保留并优先使用上位机有效限幅。 [Control2 数据流与实现](control2/README.md#数据流与实现) |
 | 模型、档案和导出 | 模型页导入 MJCF/URDF，编辑组件树、控制组和固定 TCP，按采样时刻查询坐标。选择版本可先核验文件、模型、设备及算法兼容性，然后显式加载。监测输出带会话和单位的 CSV/JSON，加载场景会保存前一会话的曲线缓冲。 [工作台装配操作](control-arm/README.md#组件树装配) · [control-arm/control_arm/model.py:241](control-arm/control_arm/model.py#L241) · [control-arm/control_arm/compatibility.py:57](control-arm/control_arm/compatibility.py#L57) |
 
 工作台的界面、算法、状态与执行文件按功能列在 [Control Arm 数据流与实现](control-arm/README.md#数据流与实现)。鼠标按键、PSO 开始及双目框选顺序见 [PSO 目标球与双目框选](control-arm/README.md#pso-目标球与双目框选)。
@@ -52,7 +52,7 @@ $$
 
 将电机上下限 $m_-,m_+$ 分别代入并排序得到区间 $[q_-,q_+]$。匹配同一设备与电机 ID、人工通过映射验证并填入模型侧安全余量 $\delta$ 后，计算 $[q_-+\delta,q_+-\delta]\cap[q_{\mathrm{MJCF,min}},q_{\mathrm{MJCF,max}}]$。仅保存包含 $q_0$ 且宽度大于零的有效输出范围。该公式适用于连续角度与线性独立传动。验证视图直接用换算后的角度更新正向运动学，超模型限位时如实显示并提示。[control2/pose_calibration.py:37](control2/pose_calibration.py#L37) · [control2/pose_calibration.py:208](control2/pose_calibration.py#L208)
 
-Control2 目标以模型度提交，转换为弧度交给五次规划。快速输入只保留各轴最新目标，运动中从已执行参考接续。接续无解时撤销旧轨迹并请求保持，等新鲜静止反馈后从实测角规划最新目标。轨迹时钟随串口应答推进，每组最多 50 ms。跟随误差按各轴最近已应答的参考计算。使能前及未激活时目标不跟随实测；使能确认后目标滑块固定在使能瞬间的实测角且不再随反馈跳动，只有手动移动过的轴才会进入位置指令。首次规划从该轴实测状态起步，已有指令的轴从上一参考的 $(q,\dot q,\ddot q)$ 接续。按传动倍率 $r$ 约束模型速度和加速度，分别取 $\min(0.35,1.5/r)$ rad/s 与 $\min(0.75,3.5/r)$ rad/s²。规划使用已验证标定交集（或未标定时使用板端 Flash 软限位与模型行程交集），发送前将模型参考换算为电机度。反馈姿态经逆映射只用于实测显示及控制检查。[control2/joint_control.py:357](control2/joint_control.py#L357) · [control-arm/control_arm/trajectory.py:63](control-arm/control_arm/trajectory.py#L63)
+Control2 目标以模型度提交，转换为弧度交给五次规划。目标滑块始终可编辑，无法发送时仅暂存。有效范围内用输入角度，超限取边界。快速输入只保留各轴最新目标，运动中从已执行参考接续。接续无解时撤销旧轨迹并请求保持，等新鲜静止反馈后从实测角规划最新目标。轨迹时钟随串口应答推进，每组最多 50 ms。按实测角检查下一采样点，超过 0.20 rad 时保持当前参考，实测跟上后继续；此时修改目标会先保持，确认静止后从实测角重新规划。无暂存目标时，使能确认后目标显示使能瞬间的实测角，只有手动移动过的轴才会进入位置指令。首次规划从该轴实测状态起步，已有指令的轴从上一参考的 $(q,\dot q,\ddot q)$ 接续。按传动倍率 $r$ 约束模型速度和加速度，分别取 $\min(0.35,1.5/r)$ rad/s 与 $\min(0.75,3.5/r)$ rad/s²。规划使用已验证标定交集（或未标定时使用板端 Flash 软限位与模型行程交集），参考先按模型有效范围裁剪，再换算为电机度并复核板端边界。反馈姿态经逆映射只用于实测显示及控制检查。[control2/joint_control.py:357](control2/joint_control.py#L357) · [control-arm/control_arm/trajectory.py:63](control-arm/control_arm/trajectory.py#L63)
 
 ### 动力学、执行器和停止
 

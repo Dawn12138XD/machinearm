@@ -100,10 +100,10 @@ class ArmControl:
     def target(self, key, value):
         with self._lock:
             state = self.snapshot.joints[key]
-            if (self.phase != "active" or self._intent is not None or not state.editable or not isfinite(value)
-                    or not state.bounds[0] <= value <= state.bounds[1]):
-                raise ValueError("目标超出有效关节限位，或当前轴无法运动")
-            self._pending[key] = value
+            if self.phase != "active" or self._intent is not None or not state.editable or not isfinite(value):
+                raise ValueError("当前轴无法发送位置目标，或角度无效")
+            lo, hi = state.bounds
+            self._pending[key] = min(max(value, lo), hi)
 
     def _snapshot(self, sample, identity, now):
         matching = self.device is not None and identity == self.device
@@ -143,12 +143,12 @@ class ArmControl:
         elif self.bounds:
             ready_status = "校验通过，可使能并拖动目标滑块（未标定限幅按 Flash ∩ 模型限位）"
         else:
-            ready_status = "校验通过，可仅使能 · 目标滑块锁定"
+            ready_status = "校验通过，可仅使能 · 目标仅暂存"
         if self.phase == "idle":
             status = blockers[0] if blockers else ready_status
         hint = ("；".join(blockers) or ready_status) if self.phase == "idle" else status
         if self.phase == "locked":
-            hint += (" · 可点击「恢复目标控制」，从实测角重新输入目标" if can_resume else
+            hint += (" · 可点击「恢复目标控制」，再手动提交目标" if can_resume else
                      " · 恢复需本次会话使能的轴反馈有效、角度在限位内且静止")
         if matching and self.board is not None and self.mapping and not all_effective:
             hint += " · " + self._position_blocker()
@@ -345,7 +345,7 @@ class ArmControl:
             if self.bounds:
                 self._activate()
             else:
-                self.phase, self.status = "enabled_only", "使能已确认 · 目标滑块锁定"
+                self.phase, self.status = "enabled_only", "使能已确认 · 目标仅暂存"
 
     def _ordinary_allowed(self):
         return self._intent != "disable"
@@ -358,13 +358,14 @@ class ArmControl:
         slots = self._slots()
         if not (self.verified_connection and self._valid(sample, now, slots, expected=1) and self._inside()):
             raise ValueError("反馈失效、故障或实际角越界，已撤销目标")
-        if any(abs(radians(self.actual[key] - sent)) > FOLLOW_ERROR
-               for key, sent in self.sent_positions.items()):
-            raise ValueError("实测角与执行参考偏差过大")
+        lagging = any(abs(radians(self.actual[key] - sent)) > FOLLOW_ERROR
+                      for key, sent in self.sent_positions.items())
         if self.retarget:
             self.retarget.update(pending)
             if now > self._deadline:
-                raise ValueError("改目标后等待静止超时")
+                self.retarget.clear()
+                self.status = "等待静止超时 · 已保持，可重新提交目标"
+                return
             if sample.at < self._hold_at or not self._valid(sample, now, slots, expected=1, still=True):
                 return
             pending, self.retarget = self.retarget, {}
@@ -374,6 +375,9 @@ class ArmControl:
         keys = tuple(key for key in self.bounds if key in goal)
         commanded_slots = tuple(self.mapping[key][0]-1 for key in keys)
         actual = np.radians([self.actual[key] for key in keys])
+        if pending and (lagging or self.status.startswith("实测角跟随较慢")):
+            self._hold_for_retarget(wire, commanded_slots, goal)
+            return
         scales = np.asarray([m.direction*m.ratio for _, m in (self.mapping[key] for key in keys)])
         velocity = np.array([sample.states[slot].velocity_rad_s for slot in commanded_slots]) / scales
         start = Reference(actual.copy(), velocity, np.zeros_like(velocity))
@@ -395,12 +399,7 @@ class ArmControl:
                     return
                 # A reversal can be infeasible from the current derivatives.
                 # Cancel the old goal before waiting for a stationary restart.
-                wire.hold(commanded_slots, self.board)
-                self._clear_motion()
-                self.retarget = goal
-                self._hold_at = monotonic()
-                self._deadline = self._hold_at + STOP_TIMEOUT
-                self.status = "正在保持并等待静止，随后执行最新目标"
+                self._hold_for_retarget(wire, commanded_slots, goal)
                 return
             self.curve = curve
             self.targets = goal
@@ -413,13 +412,21 @@ class ArmControl:
         next_time = min(self.curve.duration, self.curve_time + min(now-self.reference_at, POLL_SECONDS))
         self.reference_at = now
         ref = self.curve.sample(next_time).q
+        if np.any(np.abs(ref - actual) > FOLLOW_ERROR):
+            # Keep refreshing the same bounded reference while the motors catch up.
+            next_time = self.curve_time
+            ref = self.curve.sample(next_time).q
+            self.status = "实测角跟随较慢 · 暂停推进，可修改目标"
+        elif self.status.startswith("实测角跟随较慢"):
+            self.status = "正在跟踪最新目标"
         model_positions = dict(zip(commanded_slots, map(degrees, ref), strict=True))
         axis_keys = dict(zip(commanded_slots, keys, strict=True))
-        positions = {slot: self.mapping[key][1].to_motor(model_positions[slot])
-                     for slot, key in axis_keys.items()}
-        if any(not self.board.min_deg[slot] <= value <= self.board.max_deg[slot]
-               for slot, value in positions.items()):
-            raise ValueError("电机参考越出板载限位")
+        positions = {}
+        for slot, key in axis_keys.items():
+            lo, hi = self.bounds[key]
+            model_positions[slot] = min(max(model_positions[slot], lo), hi)
+            angle = self.mapping[key][1].to_motor(model_positions[slot])
+            positions[slot] = min(max(angle, self.board.min_deg[slot]), self.board.max_deg[slot])
 
         def acknowledged(slot):
             self.sent_positions[axis_keys[slot]] = model_positions[slot]
@@ -429,6 +436,14 @@ class ArmControl:
                 self.curve_time = next_time
         except TimeoutError:
             return
+
+    def _hold_for_retarget(self, wire, slots, goal):
+        wire.hold(slots, self.board)
+        self._clear_motion()
+        self.retarget = goal
+        self._hold_at = monotonic()
+        self._deadline = self._hold_at + STOP_TIMEOUT
+        self.status = "正在保持并等待静止，随后执行最新目标"
 
     def _clear_motion(self):
         self.targets.clear()

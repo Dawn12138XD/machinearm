@@ -137,7 +137,8 @@ class TestJointControl(unittest.TestCase):
     def enable(self):
         self.wait(self.win.enable_button.isEnabled)
         self.win.enable_button.click()
-        self.wait(lambda: self.win.rows[self.LEFT].target.isEnabled())
+        self.wait(lambda: self.win.state("left").joints[self.LEFT].editable)
+        self.win.refresh_status()
 
     def original_h7(self):
         file = self.win.file
@@ -160,8 +161,6 @@ class TestJointControl(unittest.TestCase):
         self.assertFalse(win.rows[self.LEFT].actual.isEnabled())
         self.assertEqual(win.rows[self.LEFT].target.minimum(), win.rows[self.LEFT].actual.minimum())
         self.assertEqual(win.state("left").joints[self.LEFT].bounds, (-30., 30.))
-        with self.assertRaises(ValueError):
-            win.links["left"].control.target(self.LEFT, 31.)
         for angle in (3, 5, 8):
             win.rows[self.LEFT].target.setValue(angle*1000)
         self.wait(lambda: (win.state("left").joints[self.LEFT].target == 8.
@@ -250,21 +249,57 @@ class TestJointControl(unittest.TestCase):
         row.target.setValue(6000)
         self.wait(lambda: 0x2A in self.commands())
         board.reply_feedback = False
-        self.wait(lambda: row.target_text.text() == "已锁定")
-        self.assertFalse(row.target.isEnabled())
+        self.wait(lambda: self.win.state("left").phase == "locked")
+        self.assertTrue(row.target.isEnabled())
         self.assertEqual(row.target.styleSheet(), "")
         self.assertFalse(self.win.resume_button.isEnabled())
         board.reply_feedback = True
         self.wait(self.win.resume_button.isEnabled)
         self.win.resume_button.click()
-        self.wait(row.target.isEnabled)
-        self.assertEqual(row.target_text.text(), "0.000°")
+        self.wait(self.win.send_button.isEnabled)
+        self.assertEqual(row.target_text.text(), "6.000° · 暂存")
         commands = self.commands()
         self.assertEqual(commands.count(0x2B), 1)
         self.assertNotIn(0x02, commands)
         self.assertNotIn(0x2A, commands[commands.index(0x2C):])
         row.target.setValue(-3000)
         self.wait(lambda: self.commands().count(0x2A) > commands.count(0x2A))
+
+    def test_offline_draft_requires_explicit_send_and_is_clamped(self):
+        board = self.original_h7()
+        board.follow_positions = True
+        self.win.file.save("left", "limits", "usb:COM801", {self.LEFT: (3, MotorLimits(-16., 16., 2.))})
+        row = self.win.rows[self.LEFT]
+        self.assertTrue(row.target.isEnabled())
+        self.win.submit(self.LEFT, 50000)
+        self.assertEqual(self.commands(), [])
+        self.connect(1)
+        self.enable()
+        self.assertEqual(row.target.value(), 6000)
+        self.assertEqual(self.commands(), [0x01])
+        self.win.send_button.click()
+        self.wait(lambda: board.position[2] == -12.)
+        self.assertEqual(self.win.state("left").joints[self.LEFT].target, 6.)
+        self.assertTrue(row.target.isEnabled())
+        self.assertTrue(all(-12. <= unpack("<Bf", data)[1] <= 12.
+                            for cmd, data in board.sent if cmd == 0x10))
+
+    def test_lag_pauses_reference_then_accepts_new_goal_without_disabling(self):
+        board = self.boards["COM801"]
+        self.connect(1)
+        self.enable()
+        row = self.win.rows[self.LEFT]
+        row.target.setValue(28000)
+        self.wait(lambda: "暂停推进" in self.win.state("left").status)
+        self.assertTrue(row.target.isEnabled())
+        self.assertTrue(board.enabled[0])
+        self.assertEqual(self.win.state("left").phase, "active")
+        references = [unpack("<7f", data[1:])[0] for cmd, data in board.sent if cmd == 0x2A]
+        self.assertLessEqual(max(map(abs, references)), degrees(.20) * 2 + .001)
+        row.target.setValue(-3000)
+        self.wait(lambda: any(cmd == 0x2A and unpack("<7f", data[1:])[0] > 5.9
+                              for cmd, data in board.sent))
+        self.assertNotIn(0x02, self.commands())
 
     def test_wrong_board_blocks_and_legacy_can_enable_without_local_limits(self):
         self.connect(2)
@@ -278,9 +313,10 @@ class TestJointControl(unittest.TestCase):
         self.connect(1)
         self.wait(lambda: "Flash 限位已读" in self.win.enable_status.text()
                   and self.win.rows[self.LEFT].actual_text.text().startswith("4.000°"))
-        self.assertEqual(self.win.rows[self.LEFT].target_text.text(), "—")
+        self.assertTrue(self.win.rows[self.LEFT].target_text.text().endswith("未发送"))
         self.assertTrue(self.win.enable_button.isEnabled())
-        self.assertFalse(self.win.rows[self.LEFT].target.isEnabled())
+        self.assertTrue(self.win.rows[self.LEFT].target.isEnabled())
+        self.assertFalse(self.win.state("left").joints[self.LEFT].editable)
         self.assertIn("0x81", self.win.enable_status.text())
         self.assertIn("映射验证", self.win.enable_status.text())
         self.assertIn("绑定了不同板卡", self.win.enable_status.text())
@@ -324,7 +360,7 @@ class TestJointControl(unittest.TestCase):
         self.wait(lambda: 0x2A in self.commands())
         board.reply_feedback = False
         self.wait(lambda: self.win.state("left").phase == "locked"
-                  and not self.win.rows[self.LEFT].target.isEnabled())
+                  and not self.win.state("left").joints[self.LEFT].editable)
         self.assertIn(0x2C, self.commands())
         self.win.connect_button.click()
         self.assertIn("保持请求已应答", self.win.notice.text())
@@ -357,8 +393,8 @@ class TestJointControl(unittest.TestCase):
         self.wait(lambda: "有效限位" in self.win.rows[self.LEFT].bounds.text())
         self.enable()
         self.assertEqual(self.win.state("left").joints[self.LEFT].bounds, (-23., 23.))
-        with self.assertRaises(ValueError):
-            self.win.links["left"].control.target(self.LEFT, 24.)
+        self.win.links["left"].control.target(self.LEFT, 24.)
+        self.wait(lambda: self.win.state("left").joints[self.LEFT].target == 23.)
 
     def test_original_h7_enable_position_hold_and_disable(self):
         board = self.original_h7()
@@ -390,7 +426,8 @@ class TestJointControl(unittest.TestCase):
         self.win.enable_button.click()
         self.wait(lambda: self.win.state("left").phase == "locked")
         self.assertIn("拒绝 0x01", self.win.state("left").status)
-        self.assertFalse(self.win.rows[self.LEFT].target.isEnabled())
+        self.assertTrue(self.win.rows[self.LEFT].target.isEnabled())
+        self.assertFalse(self.win.state("left").joints[self.LEFT].editable)
         self.assertEqual(self.commands(), [0x01])
         board.reject = None
         self.enable()
@@ -407,7 +444,8 @@ class TestJointControl(unittest.TestCase):
         with patch("control2.joint_control.ENABLE_TIMEOUT", .4):
             self.win.enable_button.click()
             self.wait(lambda: self.win.state("left").phase == "locked")
-        self.assertFalse(self.win.rows[self.LEFT].target.isEnabled())
+        self.assertTrue(self.win.rows[self.LEFT].target.isEnabled())
+        self.assertFalse(self.win.state("left").joints[self.LEFT].editable)
         self.assertEqual(self.commands(), [0x01])
 
     def test_original_h7_missing_enable_ack_holds_the_enabled_axis(self):
@@ -419,7 +457,8 @@ class TestJointControl(unittest.TestCase):
         self.wait(lambda: self.win.state("left").phase == "locked")
         self.assertIn("未收到 0x82 / 命令 0x01", self.win.state("left").status)
         self.assertEqual(self.commands(), [0x01, 0x10])  # Hold the actually enabled axis.
-        self.assertFalse(self.win.rows[self.LEFT].target.isEnabled())
+        self.assertTrue(self.win.rows[self.LEFT].target.isEnabled())
+        self.assertFalse(self.win.state("left").joints[self.LEFT].editable)
 
     def test_original_h7_lost_feedback_stops_references_and_reports_unconfirmed_hold(self):
         board = self.original_h7()
@@ -429,7 +468,7 @@ class TestJointControl(unittest.TestCase):
         self.wait(lambda: 0x10 in self.commands())
         board.reply_feedback = False
         self.wait(lambda: self.win.state("left").phase == "locked"
-                  and not self.win.rows[self.LEFT].target.isEnabled())
+                  and not self.win.state("left").joints[self.LEFT].editable)
         self.assertIn("原版 H7 可能继续执行上一目标", self.win.state("left").status)
         sent = self.commands()
         self.win.connect_button.click()
@@ -443,7 +482,8 @@ class TestJointControl(unittest.TestCase):
         self.wait(self.win.enable_button.isEnabled)
         self.win.enable_button.click()
         self.wait(lambda: self.win.state("left").phase == "locked")
-        self.assertFalse(self.win.rows[self.LEFT].target.isEnabled())
+        self.assertTrue(self.win.rows[self.LEFT].target.isEnabled())
+        self.assertFalse(self.win.state("left").joints[self.LEFT].editable)
         self.assertEqual(self.commands()[:2], [0x2B, 0x2C])
         self.assertNotIn(0x2A, self.commands())
         self.assertFalse(self.win.state("left").joints[self.LEFT].commanded)
@@ -460,11 +500,11 @@ class TestJointControl(unittest.TestCase):
                   {other: (2, MotorLimits(-35., 35., 1.))})
         self.connect(1)
         self.wait(lambda: win.rows[other].actual_text.text().startswith("0.000°"))
-        self.assertFalse(win.rows[other].target.isEnabled())
-        self.assertEqual(win.rows[other].target_text.text(), "—")
+        self.assertTrue(win.rows[other].target.isEnabled())
+        self.assertTrue(win.rows[other].target_text.text().endswith("未发送"))
         board.position[1] = 2.
         self.wait(lambda: win.rows[other].actual.value() == 2000)
-        self.assertEqual(win.rows[other].target_text.text(), "—")
+        self.assertTrue(win.rows[other].target_text.text().endswith("未发送"))
         self.assertEqual(self.commands(), [])
         self.enable()
         self.wait(lambda: win.rows[other].target.value() == 2000)

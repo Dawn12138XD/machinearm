@@ -15,7 +15,7 @@ if /i "%~1"=="calibration" goto calibration
 echo.
 echo === Control2 机械臂工作台 ===
 echo [1] 实机关节角度控制 - 选择各臂 COM，连接后查看真实反馈
-echo     完成标定并确认使能后，拖动目标滑块才提交运动
+echo     目标滑块可随时编辑，发令条件满足后拖动滑块或发送暂存目标
 echo [2] 姿态映射与电机限幅 - 模型预览，串口仅查询反馈
 echo [Q] 退出
 choice /c 12Q /n /m "选择 [1/2/Q]："

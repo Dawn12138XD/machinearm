@@ -1,6 +1,6 @@
 """Control2 joint-angle window. All displayed angles are model coordinates."""
 import argparse
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from math import ceil, floor, radians
 import os
 from pathlib import Path
@@ -28,6 +28,7 @@ class Connection:
     control: ArmControl
     port: object = None
     link: H7Link | None = None
+    drafts: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -104,10 +105,11 @@ class JointWindow(W.QMainWindow):
         editor = W.QVBoxLayout(pane)
         self.controls_title = W.QLabel(objectName="section")
         editor.addWidget(self.controls_title)
-        hint = W.QLabel("拖动或按方向键更新目标，运动中也可改。目标锁定时查看上方原因；"
-                        "原轴仍使能且静止后，可点击「恢复目标控制」再输入目标。",
+        hint = W.QLabel("拖动滑块或按方向键修改目标，超限取边界。无法发令时只暂存，"
+                        "恢复后可继续拖动或点「发送暂存目标」。",
                         wordWrap=True, objectName="hint")
         editor.addWidget(hint)
+        self.send_button = self.button(editor, "发送暂存目标", self.send_drafts)
         self.scroll = W.QScrollArea(widgetResizable=True)
         self.scroll.setMinimumWidth(475)
         editor.addWidget(self.scroll, 1)
@@ -274,11 +276,28 @@ class JointWindow(W.QMainWindow):
             self.notice.setText(str(exc))
 
     def submit(self, key, tick):
-        value = tick / ANGLE_SCALE
+        entry = self.links[self.group]
+        joint = self.state(self.group).joints[key]
+        lo, hi = joint.bounds
+        value = min(max(tick / ANGLE_SCALE, lo), hi)
+        entry.drafts[key] = value
+        if not joint.editable:
+            return
         try:
-            self.links[self.group].control.target(key, value)
+            entry.control.target(key, value)
         except ValueError as exc:
             self.notice.setText(str(exc))
+
+    def send_drafts(self):
+        entry = self.links[self.group]
+        joints = self.state(self.group).joints
+        for key, value in entry.drafts.items():
+            joint = joints[key]
+            if joint.editable and (not joint.commanded or joint.target != value):
+                try:
+                    entry.control.target(key, value)
+                except ValueError as exc:
+                    self.notice.setText(str(exc))
 
     def state(self, group):
         """Model-coordinate public state for both the live sliders and the renderer."""
@@ -315,10 +334,18 @@ class JointWindow(W.QMainWindow):
             f"{GROUP_LABELS.get(g, g)}  {s.status}  · 有效反馈 {sum(j.fresh for j in s.joints.values())}"
             f"  · 使能反馈 {sum(j.enabled is True for j in s.joints.values())}"
             for g, s in snapshots.items()))
+        can_send_draft = False
         for key, row in self.rows.items():
             joint = state.joints[key]
-            target = joint.target
             lo, hi = joint.bounds
+            draft = entry.drafts.get(key)
+            if draft is not None:
+                draft = entry.drafts[key] = min(max(draft, lo), hi)
+            unsent = draft is not None and (not joint.commanded or draft != joint.target)
+            can_send_draft |= unsent and joint.editable
+            target = draft if draft is not None else joint.target
+            if target is None:
+                target = min(max(0., lo), hi)
             low, high = ceil(ANGLE_SCALE*lo), floor(ANGLE_SCALE*hi)
             for slider, value in ((row.target, target), (row.actual, joint.actual)):
                 high_bound = max(low, high)
@@ -333,17 +360,15 @@ class JointWindow(W.QMainWindow):
                     slider.setProperty("known", known)
                     slider.setStyleSheet("" if known else UNKNOWN_SLIDER)
             actual_known = joint.actual is not None
-            can_drag = joint.editable and low < high
-            row.target.setEnabled(can_drag)
-            row.target.setCursor(C.Qt.CursorShape.PointingHandCursor if can_drag else C.Qt.CursorShape.ArrowCursor)
-            row.target_text.setText(f"{target:.3f}°" if target is not None else
-                                    "已锁定" if state.phase in ("locked", "resume") and not row.model_only else "—")
+            row.target_text.setText(f"{target:.3f}°" + (" · 暂存" if unsent else
+                                    " · 未发送" if not joint.editable else ""))
             row.actual_text.setText(f"{joint.actual:.3f}° · {joint.status}" if actual_known else
                                     "无 H7 反馈" if row.model_only else joint.status)
             effective = key in entry.control.effective_keys
             limited = key in entry.control.bounds
             label = "有效限位" if effective else "板端∩模型" if limited else "模型行程"
             row.bounds.setText(f"{label}  {lo:.3f}° ～ {hi:.3f}°")
+        self.send_button.setEnabled(can_send_draft)
         any_fresh = any(j.fresh for s in snapshots.values() for j in s.joints.values())
         any_actual = any(j.actual is not None for s in snapshots.values() for j in s.joints.values())
         self.view_state.setText("真实反馈镜像" if any_fresh else

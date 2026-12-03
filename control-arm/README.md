@@ -11,11 +11,11 @@
 | **1 双臂 PSO 点位** | 在下表选择连接方式。仿真使用 `arm4_final_gripper` 双臂。 |
 | **2 PPO / SAC 策略** | 选择 PPO 或 SAC 后打开 `arm4` 单臂空间页。等待权重加载提示，编辑目的点后按「开始跟踪」。仿真不打开串口。 |
 | **3 双目识别** | 打开内置双臂仿真。左侧三维视口显示双目相机和黄色感知球，右侧上下排列左目和右目 RGB。框选同一个球并定位成功后，显示同帧坐标、误差、检测置信度和青色目标框。 |
-| **4 实机逐关节控制与标定** | **1** 打开 `arm4` 单臂硬件页，选 COM 连接后查看板卡角和三维姿态。**2** 打开 `arm4_final_gripper` 双臂硬件页，分别连接和加载两臂档案。子菜单按 `Q` 退出。 |
+| **4 实机连接与标定** | **1** 打开 `arm4` 单臂硬件页，选 COM 连接后查看板卡角和三维姿态。**2** 打开 `arm4_final_gripper` 双臂硬件页，分别连接和加载两臂档案。**3** 打开与菜单 **8** 相同的 Control2 逐轴控制。子菜单按 `Q` 退出。 |
 | **5 独立强化学习训练** | 打开 PPO/SAC 训练工具，选择模型、设备、步数和检查点输出位置。 |
 | **6 控制平台总览** | 打开纯仿真。上次保存的场景和 TCP 可恢复，启动时所有任务为待机。 |
 | **7 Control2 姿态映射与限幅** | 打开只读标定，选臂和板卡 COM，分别保存映射和限幅。 |
-| **8 Control2 实机关节角度控制** | 连接后查看逐臂使能条件。各轴设角前目标随实际角度，确认使能后拖动目标滑块提交。 |
+| **8 Control2 实机关节角度控制** | 目标滑块可随时编辑，发令条件满足后改角或发送暂存目标。各轴设角前目标随实际角度，确认使能后拖动目标滑块提交。 |
 
 | PSO 子菜单 | 串口和输出 |
 | --- | --- |
@@ -104,7 +104,7 @@ Qt 与模拟串口用例核验原版 `0x81` 即时映射、`0x84` 写入回读�
 
 ## Control2 关节控制与姿态标定
 
-菜单 **8** 的关节滑块支持运动中改目标。若无法接续五次轨迹，程序撤销旧轨迹并请求保持，等新鲜静止反馈后再规划最新目标。滑块显示「已锁定」时查看顶部原因。原轴仍使能、反馈有效且在限位内静止后，点击「恢复目标控制」，再从实测角重新输入目标。[Control2 操作与数据流](../control2/README.md#数据流与实现)
+菜单 **8** 的目标滑块始终可编辑，超限输入取边界。跟随滞后时保持当前参考，实测跟上后继续。反馈异常时停止发令，修改只暂存，恢复后可继续拖动或点击「发送暂存目标」。[Control2 操作与数据流](../control2/README.md#数据流与实现)
 
 工作台菜单 **7** 打开 Control2 姿态标定，**8** 打开实机关节角度控制。也可双击 [control2/start.bat:1](../control2/start.bat#L1) 直接进入 Control2 菜单。默认场景是双臂夹爪。标定和控制共用 H7 通信与本机标定 JSON。控制页支持原版 H7 的 `0x81` 回读和逐轴指令，以及扩展 H7 的 `0x84` 回读和受保护指令。使能前须匹配设备、验证映射、保存限幅并读到板端软限位。单独搬迁安装时须带上并列的 Control2 目录。[Control2 操作说明](../control2/README.md) · [Control2 数据流与实现](../control2/README.md#数据流与实现)
 
@@ -112,7 +112,7 @@ Qt 与模拟串口用例核验原版 `0x81` 即时映射、`0x84` 写入回读�
 
 ### Control2 关节控制与姿态标定
 
-菜单 **7** 通过兼容入口加载 `control2/calibration_app.py`，菜单 **8** 由 `control2/start.bat` 加载 `control2/joint_app.py`。两者通过 `control2/h7_link.py` 共用 H7 串口线程逻辑与工作台的帧编解码库，并复用 `model.py`、`viewport.py`。关节控制从共用档案读取标定，在模型坐标调用 `trajectory.py` 生成五次参考，再由 `h7_link.py` 按板卡协议发送。[control2/h7_link.py:51](../control2/h7_link.py#L51) · [Control2 数据流与实现](../control2/README.md#数据流与实现)
+菜单 **7** 和 **8** 统一走 `control2/start.bat`，分别进入 `control2/calibration_app.py` 与 `control2/joint_app.py`。旧 Python 标定入口也转发至同一标定页。两者通过 `control2/h7_link.py` 共用 H7 串口线程逻辑与工作台的帧编解码库，并复用 `model.py`、`viewport.py`。关节控制从共用档案读取标定，在模型坐标调用 `trajectory.py` 生成五次参考，再由 `h7_link.py` 按板卡协议发送。[control2/h7_link.py:51](../control2/h7_link.py#L51) · [Control2 数据流与实现](../control2/README.md#数据流与实现)
 
 公共链路由 `start.bat` 选择场景和页面，`__main__.py` 创建窗口，`app.py` 把页面事件提交给 `runtime.py` 的控制循环。每臂独立获取控制权。循环发布快照，由 `viewport.py` 绘制物理状态、`pages.py` 更新数值与反馈。下表文件相对于 `control-arm/`。[start.bat:18](start.bat#L18) · [control_arm/__main__.py:7](control_arm/__main__.py#L7) · [control_arm/app.py:84](control_arm/app.py#L84) · [control_arm/runtime.py:1248](control_arm/runtime.py#L1248)
 
