@@ -7,6 +7,7 @@
 !/*.bat
 !/ttt/
 !/converter/
+!/rl-learning/
 /ttt/*
 !/ttt/*.py
 !/ttt/*.bat
