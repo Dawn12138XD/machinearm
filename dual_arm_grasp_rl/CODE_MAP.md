@@ -5,9 +5,9 @@
 | 功能或修改需求 | 文件路径 | 类或函数 / 参数 | 可能影响的模块 |
 | :--- | :--- | :--- | :--- |
 | 初始姿态、方块尺寸、指垫几何与开爪角 | [scene_builder.py](scene_builder.py) | `HOME_Q`、`CUBE_HALF_SIZE`、`GRIPPER_OPEN_Q`、`build_dual_arm_grasp_model` | `dual_arm_env.py`、`studio/sim_plugin.py` |
-| 课程阶段范围、预抓取偏移、IK基座与残差叠加 | [dual_arm_env.py](dual_arm_env.py) | `CURRICULUM_STAGES`、`PREGRASP_Z_OFFSET`、`DualArmGraspEnv.reset/step`、`compute_ik_reach_action`、`_move_to_pregrasp` | `train.py`、`eval.py` |
-| 双臂独立网络结构、GAE 与 PPO 更新、权重导出 | [ppo_shared.py](ppo_shared.py) | `ActorCritic`、`DualRolloutBuffer`、`SharedPPOAgent.act_pair/update/save/load` | `train.py`、`eval.py`、`studio/sim_plugin.py` |
-| 训练循环、双臂平衡课程晋级与最优权重保存 | [train.py](train.py) | `parse_args`（含 `--residual-reach`）、`main` | `checkpoints/*` |
+| 课程阶段范围、预抓取偏移、IK基座与交接起步 | [dual_arm_env.py](dual_arm_env.py) | `CURRICULUM_STAGES`、`PREGRASP_Z_OFFSET`、`DualArmGraspEnv.reset/step`、`compute_ik_reach_action`、`ik_handoff_reset` | `train.py`、`eval.py` |
+| 双臂独立网络结构、GAE 与 PPO 更新、权重导出 | [ppo_shared.py](ppo_shared.py) | `ActorCritic`、`DualRolloutBuffer`、`SharedPPOAgent.act_pair/update/reset_critic/save/load` | `train.py`、`eval.py`、`studio/sim_plugin.py` |
+| 训练循环、双臂平衡课程晋级与最优权重保存 | [train.py](train.py) | `parse_args`（含 `--residual-reach`、`--ik-handoff`、`--progress-reward`、`--critic-warmup-steps`、`--mix-stages`）、`main` | `checkpoints/*` |
 | 两阶段串联滞回评估与 3D 回放 | [eval.py](eval.py) | `main`（支持 `--reach-mode rl/ik/residual` 与 `--reach-only`）、`run_episodes` | `dual_arm_env.py`、`ppo_shared.py` |
 | MuJoCo Studio 实时仿真插件与两阶段切换 | [studio/sim_plugin.py](studio/sim_plugin.py) | `NumpyActor`、`SimPlugin._load_actor/on_post_step` | `studio/launch_sidecar.py` |
 

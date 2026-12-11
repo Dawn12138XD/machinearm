@@ -14,6 +14,7 @@
 | [test_env.py](test_env.py) | 静态执行器阻尼、三阶段重力落稳、物理稳定性与双臂 PPO 更新单元测试 |
 | [studio/sim_plugin.py](studio/sim_plugin.py) | MuJoCo Studio 交互插件：自动成对加载 `*_actor.npz` 并在两阶段间滞回切换 |
 | [CODE_MAP.md](CODE_MAP.md) | 模块定位、公开接口、数据流与关键参数索引 |
+| [EXPERIMENT_LOG.md](EXPERIMENT_LOG.md) | 按时间戳记录每次算法演进、定量评估与“验尸”归因日志 |
 
 ## 快速使用（`t88` 环境）
 
@@ -35,4 +36,8 @@ D:\software\Anaconda\envs\t88\python.exe -m dual_arm_grasp_rl.eval --reach-check
 D:\software\Anaconda\envs\t88\python.exe -m dual_arm_grasp_rl.train --phase reach --residual-reach --residual-scale 0.25 --total-steps 150000 --device cpu
 D:\software\Anaconda\envs\t88\python.exe -m dual_arm_grasp_rl.eval --reach-mode ik --grasp-checkpoint dual_arm_grasp_rl/checkpoints/best_grasp_model.pt --stage 2 --episodes 20
 D:\software\Anaconda\envs\t88\python.exe -m dual_arm_grasp_rl.eval --reach-mode residual --reach-checkpoint dual_arm_grasp_rl/checkpoints/residual_reach_model.pt --grasp-checkpoint dual_arm_grasp_rl/checkpoints/best_grasp_model.pt --stage 2 --episodes 20
+
+# 6. 方法 B：纯 IK 真实交接态上的 Grasp 微调与评估
+D:\software\Anaconda\envs\t88\python.exe -m dual_arm_grasp_rl.train --resume dual_arm_grasp_rl/checkpoints/best_grasp_model.pt --phase grasp --ik-handoff --lr 5e-5 --total-steps 2300000 --device cpu
+D:\software\Anaconda\envs\t88\python.exe -m dual_arm_grasp_rl.eval --reach-mode ik --grasp-checkpoint dual_arm_grasp_rl/checkpoints/handoff_best_grasp_model.pt --stage 2 --episodes 20
 ```

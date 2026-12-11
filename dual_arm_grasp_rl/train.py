@@ -30,6 +30,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--resume", type=str, default="", help="断点续训权重路径")
     parser.add_argument("--residual-reach", action="store_true", help="启用 IK Base + 轻量 Residual PPO 训练 Reach")
     parser.add_argument("--residual-scale", type=float, default=0.25, help="Residual 动作缩放系数")
+    parser.add_argument("--ik-handoff", action="store_true", help="方法 B：grasp 阶段从 1A 纯 IK 真实交接态起步微调")
+    parser.add_argument("--progress-reward", action="store_true", help="启用单调过程打分 S(s) + 严格 PBRS 重塑奖励")
+    parser.add_argument("--critic-warmup-steps", type=int, default=0, help="续训切换奖励时冻结 Actor 仅热身 Critic 的步数")
+    parser.add_argument("--mix-stages", action="store_true", help="按 20%/30%/50% 混合采样 Stage 0/1/2 防止微调遗忘")
     parser.add_argument("--device", type=str, default="cpu", help="训练设备 (cpu 或 cuda)")
     return parser.parse_args()
 
@@ -47,6 +51,8 @@ def main() -> None:
         seed=args.seed,
         residual_reach=args.residual_reach,
         residual_scale=args.residual_scale,
+        ik_handoff_reset=args.ik_handoff,
+        progress_reward=args.progress_reward,
     )
     agent = SharedPPOAgent(
         obs_dim=env.obs_dim,
@@ -64,12 +70,20 @@ def main() -> None:
         meta = agent.load(args.resume)
         start_step = meta["total_steps"]
         env.set_stage(meta["stage"])
+        if args.critic_warmup_steps > 0:
+            agent.reset_critic()
         print(f"[续训] 已加载 {args.resume}, stage={env.stage}, total_steps={start_step}")
 
     save_dir = Path(args.save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
 
-    obs = env.reset()
+    def _reset_env():
+        if args.mix_stages:
+            st = int(np.random.choice([0, 1, 2], p=[0.2, 0.3, 0.5]))
+            return env.reset(stage=st)
+        return env.reset()
+
+    obs = _reset_env()
     ep_reward_l, ep_reward_r = 0.0, 0.0
     ep_rewards = deque(maxlen=50)
     left_successes = deque(maxlen=50)
@@ -104,6 +118,7 @@ def main() -> None:
                 # 课程学习自动晋级检查：要求左右臂各自均达到阈值，防止单臂偏科提前晋级
                 if (
                     args.auto_curriculum
+                    and not args.mix_stages
                     and env.stage < 2
                     and len(left_successes) == left_successes.maxlen
                     and float(np.mean(left_successes)) >= args.promote_threshold
@@ -112,16 +127,20 @@ def main() -> None:
                     env.set_stage(env.stage + 1)
                     left_successes.clear()
                     right_successes.clear()
+                    best_success = 0.0
                     print(f"[课程晋级] step={step} -> 进入 Stage {env.stage}")
 
-                obs = env.reset()
+                obs = _reset_env()
                 next_done = False
 
             if step >= args.total_steps:
                 break
 
         if agent.buffer.ptr > 0:
-            stats = agent.update(obs, next_done)
+            is_warmup = args.critic_warmup_steps > 0 and (step - start_step) <= args.critic_warmup_steps
+            stats = agent.update(obs, next_done, freeze_actor=is_warmup)
+            if is_warmup:
+                stats["pg_loss"] = 0.0
             l_rate = float(np.mean(left_successes)) if left_successes else 0.0
             r_rate = float(np.mean(right_successes)) if right_successes else 0.0
             succ_rate = 0.5 * (l_rate + r_rate)
@@ -152,7 +171,15 @@ def main() -> None:
                     + "\n"
                 )
 
-            prefix = "residual_" if args.residual_reach else ""
+            prefix = (
+                "residual_"
+                if args.residual_reach
+                else (
+                    "pbrs_clean_"
+                    if (args.ik_handoff and args.progress_reward and args.critic_warmup_steps > 0)
+                    else ("pbrs_handoff_" if (args.ik_handoff and args.progress_reward) else ("handoff_" if args.ik_handoff else ""))
+                )
+            )
             latest_name = f"{prefix}latest_model.pt" if args.phase == "full" else f"{prefix}{args.phase}_model.pt"
             best_name = f"{prefix}best_model.pt" if args.phase == "full" else f"{prefix}best_{args.phase}_model.pt"
             agent.save(save_dir / latest_name, stage=env.stage, total_steps=step)

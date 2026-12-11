@@ -214,7 +214,19 @@ class SharedPPOAgent:
             value_t,
         )
 
-    def update(self, next_obs: Dict[str, np.ndarray], next_done: bool) -> Dict[str, float]:
+    def reset_critic(self) -> None:
+        """切换奖励尺度时重置左右臂 Critic 线性输出头，消除旧价值尺度偏置。"""
+        for side, net in self.networks.items():
+            _layer_init(net.critic[-1], std=1.0, bias_const=0.0)
+            self.optimizers[side].state.clear()
+
+    def update(
+        self,
+        next_obs: Dict[str, np.ndarray],
+        next_done: bool,
+        *,
+        freeze_actor: bool = False,
+    ) -> Dict[str, float]:
         """分别使用左右臂各自经验独立计算 GAE 并更新各自的 ActorCritic 网络。"""
         next_obs_t = torch.as_tensor(
             np.stack([next_obs["left"], next_obs["right"]], axis=0),
@@ -269,12 +281,18 @@ class SharedPPOAgent:
                     vf_loss = 0.5 * torch.max(v_loss_unclipped, v_loss_clipped).mean()
 
                     ent_loss = entropy.mean()
-                    loss = pg_loss - self.ent_coef * ent_loss + self.vf_coef * vf_loss
-
-                    opt.zero_grad()
-                    loss.backward()
-                    nn.utils.clip_grad_norm_(net.parameters(), self.max_grad_norm)
-                    opt.step()
+                    if freeze_actor:
+                        loss = self.vf_coef * vf_loss
+                        opt.zero_grad()
+                        loss.backward()
+                        nn.utils.clip_grad_norm_(net.critic.parameters(), self.max_grad_norm)
+                        opt.step()
+                    else:
+                        loss = pg_loss - self.ent_coef * ent_loss + self.vf_coef * vf_loss
+                        opt.zero_grad()
+                        loss.backward()
+                        nn.utils.clip_grad_norm_(net.parameters(), self.max_grad_norm)
+                        opt.step()
 
                     pg_losses.append(float(pg_loss.item()))
                     vf_losses.append(float(vf_loss.item()))

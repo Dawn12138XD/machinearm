@@ -79,6 +79,8 @@ class DualArmGraspEnv:
         seed: int | None = None,
         residual_reach: bool = False,
         residual_scale: float = 0.25,
+        ik_handoff_reset: bool = False,
+        progress_reward: bool = False,
     ) -> None:
         if phase not in ("reach", "grasp", "full"):
             raise ValueError(f"不支持的 phase={phase!r}，应为 'reach' / 'grasp' / 'full'")
@@ -89,6 +91,8 @@ class DualArmGraspEnv:
         self.max_steps = max_steps
         self.residual_reach = bool(residual_reach)
         self.residual_scale = float(residual_scale)
+        self.ik_handoff_reset = bool(ik_handoff_reset)
+        self.progress_reward = bool(progress_reward)
         self.rng = np.random.default_rng(seed)
 
         self.obs_dim = OBS_DIM
@@ -160,6 +164,7 @@ class DualArmGraspEnv:
         self._prev_pre_dist: Dict[str, float] = {"left": 0.0, "right": 0.0}
         self._prev_lift: Dict[str, float] = {"left": 0.0, "right": 0.0}
         self._prev_phi: Dict[str, float] = {"left": 0.0, "right": 0.0}
+        self._prev_progress: Dict[str, float] = {"left": 0.0, "right": 0.0}
         self._pinched_once: Dict[str, bool] = {"left": False, "right": False}
         self._prev_action: Dict[str, np.ndarray] = {
             "left": np.zeros(ACT_DIM, dtype=np.float32),
@@ -221,20 +226,44 @@ class DualArmGraspEnv:
             mj.mj_step(self.model, self.data)
 
         if self.phase == "grasp":
-            for side in SIDES:
-                obj = self.data.xpos[self._obj_body_id[side]].copy()
-                jitter_xyz = np.array(
-                    [
-                        float(self.rng.uniform(-0.018, 0.018)),
-                        float(self.rng.uniform(-0.018, 0.018)),
-                        float(self.rng.uniform(-0.010, 0.014)),
-                    ],
-                    dtype=np.float64,
-                )
-                self._move_to_pregrasp(side, obj + np.array([0.0, 0.0, PREGRASP_Z_OFFSET]) + jitter_xyz)
-                # 注入轻微随机关节初速，使 Grasp 策略鲁棒适应 Reach 交接瞬间的非零速度
-                self.data.qvel[self._arm_dof_idx[side]] = self.rng.uniform(-0.15, 0.15, size=7)
-            mj.mj_forward(self.model, self.data)
+            if self.ik_handoff_reset:
+                # 方法 B：使用真实 1A 物理有界 IK 闭环走到预抓取交接条件，对齐端到端真实初态分布
+                reach_phases = {"left": "reach", "right": "reach"}
+                for _ in range(120):
+                    ik_acts = self.compute_ik_reach_actions()
+                    self.step(ik_acts, side_phases=reach_phases)
+                    all_ready = True
+                    for side in SIDES:
+                        tip = self.data.site_xpos[self._tip_site_id[side]]
+                        obj = self.data.xpos[self._obj_body_id[side]]
+                        pre_dist = float(np.linalg.norm((obj + np.array([0.0, 0.0, PREGRASP_Z_OFFSET])) - tip))
+                        align = max(0.0, float(-self.data.xmat[self._j7_body_id[side]].reshape(3, 3)[2, 0]))
+                        if not (pre_dist < 0.024 and align > 0.90):
+                            all_ready = False
+                            break
+                    if all_ready:
+                        break
+                self.step_count = 0
+                for side in SIDES:
+                    self._prev_lift[side] = 0.0
+                    self._pinched_once[side] = False
+                    self._success_flags[side] = False
+                    self._dropped_flags[side] = False
+            else:
+                for side in SIDES:
+                    obj = self.data.xpos[self._obj_body_id[side]].copy()
+                    jitter_xyz = np.array(
+                        [
+                            float(self.rng.uniform(-0.018, 0.018)),
+                            float(self.rng.uniform(-0.018, 0.018)),
+                            float(self.rng.uniform(-0.010, 0.014)),
+                        ],
+                        dtype=np.float64,
+                    )
+                    self._move_to_pregrasp(side, obj + np.array([0.0, 0.0, PREGRASP_Z_OFFSET]) + jitter_xyz)
+                    # 注入轻微随机关节初速，使 Grasp 策略鲁棒适应 Reach 交接瞬间的非零速度
+                    self.data.qvel[self._arm_dof_idx[side]] = self.rng.uniform(-0.15, 0.15, size=7)
+                mj.mj_forward(self.model, self.data)
 
         contacts = self._inspect_pad_contacts()
         for side in SIDES:
@@ -257,6 +286,17 @@ class DualArmGraspEnv:
             lift_h = max(0.0, float(obj[2]) - (self._surface_z[side] + CUBE_HALF_SIZE))
             self._prev_phi[side] = self._compute_potential(
                 dist=dist,
+                align=align,
+                grip_close_ratio=grip_close_ratio,
+                fixed_hit=fixed_hit,
+                moving_hit=moving_hit,
+                is_valid_pinch=False,
+                lift_h=lift_h,
+            )
+            pad_dz = float(0.5 * (pf[2] + pm[2]) - obj[2])
+            self._prev_progress[side] = self._compute_progress_score(
+                pad_dist=self._prev_pad_dist[side],
+                pad_dz=pad_dz,
                 align=align,
                 grip_close_ratio=grip_close_ratio,
                 fixed_hit=fixed_hit,
@@ -381,6 +421,51 @@ class DualArmGraspEnv:
                 continue
 
             if self.phase == "grasp":
+                in_pocket = (pad_dist < 0.026 and abs(pad_dz) < 0.024) or pinched
+                if self.progress_reward:
+                    self._prev_pad_dist[side] = pad_dist
+                    self._prev_dist[side] = dist
+                    self._prev_lift[side] = lift_h
+                    score = self._compute_progress_score(
+                        pad_dist=pad_dist,
+                        pad_dz=pad_dz,
+                        align=align,
+                        grip_close_ratio=grip_close_ratio,
+                        fixed_hit=fixed_hit,
+                        moving_hit=moving_hit,
+                        is_valid_pinch=is_valid_pinch,
+                        lift_h=lift_h,
+                    )
+                    # 严格 PBRS 差分：悬停不动时 gamma*S - S < 0，彻底消除原地蹭分
+                    r_pbrs = 35.0 * (PBRS_GAMMA * score - self._prev_progress[side])
+                    self._prev_progress[side] = score
+
+                    r_milestone = 0.0
+                    if in_pocket and is_valid_pinch and not self._pinched_once[side]:
+                        r_milestone += 3.0
+                        self._pinched_once[side] = True
+
+                    side_success = lift_h >= SUCCESS_LIFT_HEIGHT and pad_dist < 0.045 and (fixed_hit or moving_hit)
+                    r_success = 0.0
+                    if side_success:
+                        r_success = 1.5 if self._success_flags[side] else 12.0
+                        self._success_flags[side] = True
+
+                    r_drop = 0.0
+                    if float(obj[2]) < self._surface_z[side] - 0.03:
+                        if not self._dropped_flags[side]:
+                            r_drop = -3.0
+                            self._dropped_flags[side] = True
+
+                    r_time = 0.0 if side_success else -0.04
+                    rewards[side] = float(r_pbrs + r_milestone + r_success + r_drop + r_time + r_smooth + arm_collision_penalty)
+                    info[f"{side}_dist"] = dist
+                    info[f"{side}_pad_dist"] = pad_dist
+                    info[f"{side}_lift"] = lift_h
+                    info[f"{side}_pinched"] = pinched
+                    info[f"{side}_success"] = self._success_flags[side]
+                    continue
+
                 r_center = 2.0 / (1.0 + 35.0 * pad_dist)
                 r_prog = 15.0 * (self._prev_pad_dist[side] - pad_dist)
                 self._prev_pad_dist[side] = pad_dist
@@ -388,7 +473,6 @@ class DualArmGraspEnv:
                 r_align = 0.25 * align
 
                 # 只有指垫真正套到方块两侧 (|dz| < 2.4cm 且 pad_dist < 2.6cm) 或双指接触时才给闭爪奖励
-                in_pocket = (pad_dist < 0.026 and abs(pad_dz) < 0.024) or pinched
                 if in_pocket:
                     r_grip = 1.5 * min(grip_close_ratio / 0.30, 1.0)
                 else:
@@ -600,6 +684,29 @@ class DualArmGraspEnv:
             phi_lift = 1.0 + 7.0 * min(lift_h / SUCCESS_LIFT_HEIGHT, 1.3)
 
         return float(phi_reach + phi_align + phi_close + phi_lift)
+
+    @staticmethod
+    def _compute_progress_score(
+        *,
+        pad_dist: float,
+        pad_dz: float,
+        align: float,
+        grip_close_ratio: float,
+        fixed_hit: bool,
+        moving_hit: bool,
+        is_valid_pinch: bool,
+        lift_h: float,
+    ) -> float:
+        """计算单调过程进展打分 S(s) ∈ [0, 1]，配合严格 PBRS 消除原地悬停蹭分。"""
+        s_pocket = 0.25 * float(np.exp(-30.0 * pad_dist)) + 0.10 * align
+        in_pocket = (pad_dist < 0.026 and abs(pad_dz) < 0.024) or (fixed_hit and moving_hit)
+        s_grip = 0.0
+        if in_pocket:
+            s_grip = 0.10 * min(grip_close_ratio / 0.30, 1.0) + (0.15 if is_valid_pinch else 0.0)
+        s_lift = 0.0
+        if (in_pocket and is_valid_pinch) or (pad_dist < 0.024 and (fixed_hit or moving_hit) and grip_close_ratio > 0.15):
+            s_lift = 0.40 * min(lift_h / SUCCESS_LIFT_HEIGHT, 1.0)
+        return float(np.clip(s_pocket + s_grip + s_lift, 0.0, 1.0))
 
     def _inspect_pad_contacts(self) -> Dict[str, Tuple[bool, bool]]:
         """检查左右夹爪固定指垫与活动指垫是否接触各自待抓方块。"""
