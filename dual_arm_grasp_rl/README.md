@@ -11,6 +11,7 @@
 | [ppo_shared.py](ppo_shared.py) | 左右臂各自独立的 `ActorCritic(37 -> 8)` 与 `Adam` 优化器、双臂独立 GAE-λ 缓冲区 `DualRolloutBuffer`，支持 `.pt` 与 `*_actor.npz` 导出 |
 | [train.py](train.py) | 训练入口，支持 `--phase reach/grasp/full`、双臂各自达标才晋级的课程学习、断点续训与 `best_*_model.pt` 保存 |
 | [eval.py](eval.py) | 单阶段或两阶段滞回串联（`--reach-checkpoint` + `--grasp-checkpoint`）的无头评估与 3D 视口回放 |
+| [interactive_demo.py](interactive_demo.py) | 本地 Web 交互式演示台：鼠标点击/拖拽或滑块移动方块位置，点击按钮即可触发 `1A IK + Grasp` 抓取 |
 | [test_env.py](test_env.py) | 静态执行器阻尼、三阶段重力落稳、物理稳定性与双臂 PPO 更新单元测试 |
 | [studio/sim_plugin.py](studio/sim_plugin.py) | MuJoCo Studio 交互插件：自动成对加载 `*_actor.npz` 并在两阶段间滞回切换 |
 | [CODE_MAP.md](CODE_MAP.md) | 模块定位、公开接口、数据流与关键参数索引 |
@@ -40,4 +41,7 @@ D:\software\Anaconda\envs\t88\python.exe -m dual_arm_grasp_rl.eval --reach-mode 
 # 6. 方法 B：纯 IK 真实交接态上的 Grasp 微调与评估
 D:\software\Anaconda\envs\t88\python.exe -m dual_arm_grasp_rl.train --resume dual_arm_grasp_rl/checkpoints/best_grasp_model.pt --phase grasp --ik-handoff --lr 5e-5 --total-steps 2300000 --device cpu
 D:\software\Anaconda\envs\t88\python.exe -m dual_arm_grasp_rl.eval --reach-mode ik --grasp-checkpoint dual_arm_grasp_rl/checkpoints/handoff_best_grasp_model.pt --stage 2 --episodes 20
+
+# 7. 启动交互式 Web 演示台（支持拖拽/滑块移动方块并点击开始抓取）
+D:\software\Anaconda\envs\t88\python.exe -m dual_arm_grasp_rl.interactive_demo --stage 1
 ```

@@ -15,6 +15,29 @@ from typing import Dict, Tuple
 import mujoco as mj
 import numpy as np
 
+
+def _solve_box_qp(A: np.ndarray, b: np.ndarray, lb: np.ndarray, ub: np.ndarray) -> np.ndarray:
+    """纯 NumPy 求解 7-DoF 箱式约束二次规划 min_{lb<=x<=ub} 0.5*||A x - b||_2^2。"""
+    H = A.T @ A + 1e-6 * np.eye(A.shape[1], dtype=np.float64)
+    g = A.T @ b
+    x = np.linalg.solve(H, g)
+    if np.all((x >= lb) & (x <= ub)):
+        return x
+    # Nesterov 加速投影梯度法（Lipschitz 常数 L = ||H||_2）
+    L = float(np.linalg.norm(H, ord=2))
+    inv_L = 1.0 / max(L, 1e-8)
+    x = np.clip(x, lb, ub)
+    y = x.copy()
+    t = 1.0
+    for _ in range(18):
+        grad = H @ y - g
+        x_next = np.clip(y - inv_L * grad, lb, ub)
+        t_next = 0.5 * (1.0 + np.sqrt(1.0 + 4.0 * t * t))
+        y = x_next + ((t - 1.0) / t_next) * (x_next - x)
+        x = x_next
+        t = t_next
+    return x
+
 from .scene_builder import (
     ARM_JOINT_NAMES,
     CUBE_HALF_SIZE,
@@ -52,15 +75,15 @@ CURRICULUM_STAGES: Dict[int, CurriculumRange] = {
         yaw_range=(0.0, 0.0),
     ),
     1: CurriculumRange(
-        x_range=(0.27, 0.39),
-        y_abs_range=(0.15, 0.25),
+        x_range=(0.26, 0.39),
+        y_abs_range=(0.15, 0.28),
         z_range=(0.36, 0.48),
         yaw_range=(-0.785, 0.785),
     ),
     2: CurriculumRange(
-        x_range=(0.25, 0.41),
-        y_abs_range=(0.13, 0.27),
-        z_range=(0.34, 0.52),
+        x_range=(0.23, 0.40),
+        y_abs_range=(0.14, 0.39),
+        z_range=(0.34, 0.50),
         yaw_range=(-np.pi, np.pi),
     ),
 }
@@ -172,6 +195,9 @@ class DualArmGraspEnv:
         }
         self._success_flags: Dict[str, bool] = {"left": False, "right": False}
         self._dropped_flags: Dict[str, bool] = {"left": False, "right": False}
+        self._ik_data = mj.MjData(self.model)
+        mj.mj_forward(self.model, self._ik_data)
+        self._ik_goal_cache: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
 
     def set_stage(self, stage: int) -> None:
         """切换课程学习阶段 (0, 1, 2)。"""
@@ -184,6 +210,7 @@ class DualArmGraspEnv:
 
         mj.mj_resetData(self.model, self.data)
         self.step_count = 0
+        self._ik_goal_cache.clear()
         cfg = CURRICULUM_STAGES[self.stage]
 
         for side in SIDES:
@@ -578,13 +605,101 @@ class DualArmGraspEnv:
         obs = {side: self._get_side_obs(side) for side in SIDES}
         return obs, rewards, done, info
 
+    def _get_target_axes(self, side: str) -> Tuple[np.ndarray, np.ndarray]:
+        """计算期望抓手竖直下探方向 des_x 及与方块最近 90° 边面匹配的开合方向 des_y。"""
+        des_x = np.array([0.12, 0.0, -0.9927], dtype=np.float64)
+        des_x /= np.linalg.norm(des_x)
+
+        qadr = self._obj_qpos_adr[side]
+        quat = self.data.qpos[qadr + 3 : qadr + 7]
+        yaw = float(2.0 * np.arctan2(quat[3], quat[0]))
+        j7_y = self.data.xmat[self._j7_body_id[side]].reshape(3, 3)[:, 1]
+
+        best_y = None
+        best_dot = -2.0
+        for k in range(4):
+            ang = yaw + 0.5 * np.pi * k
+            cand = np.array([np.cos(ang), np.sin(ang), 0.0], dtype=np.float64)
+            cand = cand - float(np.dot(cand, des_x)) * des_x
+            cand /= max(float(np.linalg.norm(cand)), 1e-8)
+            d = float(np.dot(cand, j7_y))
+            if d > best_dot:
+                best_dot = d
+                best_y = cand
+        assert best_y is not None
+        return des_x, best_y
+
+    def _solve_global_ik(
+        self,
+        side: str,
+        target_pos: np.ndarray,
+        des_x: np.ndarray,
+        des_y: np.ndarray,
+        q_current: np.ndarray,
+    ) -> np.ndarray:
+        """多初值有界阻尼牛顿法求解全局最优目标关节角 q*（避开限位死锁）。"""
+        qidx = self._arm_qpos_idx[side]
+        didx = self._arm_dof_idx[side]
+        qmin = self._arm_qmin[side] + 0.03
+        qmax = self._arm_qmax[side] - 0.03
+        q_home = np.clip(HOME_Q[side], qmin, qmax)
+        tip_id = self._tip_site_id[side]
+        j7_id = self._j7_body_id[side]
+        d = self._ik_data
+        jacp = np.zeros((3, self.model.nv), dtype=np.float64)
+        jacr = np.zeros((3, self.model.nv), dtype=np.float64)
+
+        seeds = [
+            np.clip(q_current, qmin, qmax),
+            q_home,
+            np.clip(q_home + np.array([0.4, -0.3, 0.4, 0.2, -0.4, 0.3, -0.5]), qmin, qmax),
+            np.clip(q_home + np.array([-0.4, 0.3, -0.4, -0.2, 0.4, -0.3, 0.5]), qmin, qmax),
+        ]
+
+        best_q = q_home.copy()
+        best_score = float("inf")
+        for seed_q in seeds:
+            q = seed_q.copy()
+            for _ in range(28):
+                d.qpos[qidx] = q
+                mj.mj_kinematics(self.model, d)
+                mj.mj_comPos(self.model, d)
+                tip = d.site_xpos[tip_id]
+                xmat = d.xmat[j7_id].reshape(3, 3)
+                pos_err = target_pos - tip
+                rot_err = np.cross(xmat[:, 0], des_x) + 0.15 * np.cross(xmat[:, 1], des_y)
+                if np.linalg.norm(pos_err) < 0.004 and float(np.dot(xmat[:, 0], des_x)) > 0.96:
+                    break
+                mj.mj_jacSite(self.model, d, jacp, jacr, tip_id)
+                J = np.vstack([jacp[:, didx], jacr[:, didx]])
+                err = np.concatenate([pos_err * 1.5, rot_err * 0.65])
+                J_pinv = J.T @ np.linalg.inv(J @ J.T + 1e-3 * np.eye(6))
+                dq = J_pinv @ err + (np.eye(7) - J_pinv @ J) @ (0.04 * (q_home - q))
+                q = np.clip(q + np.clip(dq, -0.30, 0.30), qmin, qmax)
+
+            d.qpos[qidx] = q
+            mj.mj_kinematics(self.model, d)
+            tip = d.site_xpos[tip_id]
+            xmat = d.xmat[j7_id].reshape(3, 3)
+            pos_cost = float(np.linalg.norm(target_pos - tip))
+            rot_cost = (1.0 - float(np.dot(xmat[:, 0], des_x))) + 0.10 * (1.0 - float(np.dot(xmat[:, 1], des_y)))
+            margin = float(np.min(np.minimum(q - self._arm_qmin[side], self._arm_qmax[side] - q)))
+            dist_q = float(np.linalg.norm(q - q_current))
+            score = pos_cost * 25.0 + rot_cost * 1.5 - min(margin, 0.25) * 0.2 + dist_q * 0.05
+            if score < best_score:
+                best_score = score
+                best_q = q.copy()
+                if pos_cost < 0.006 and float(np.dot(xmat[:, 0], des_x)) > 0.95 and margin > 0.06:
+                    break
+        return best_q
+
     def compute_ik_reach_action(self, side: str) -> np.ndarray:
-        """计算物理有界两段式阻尼最小二乘雅可比 IK 动作（返回 [-1, 1] 标准 8 维动作）。
+        """计算混合全局多初值 IK + 局部有界 QP-IK 动作（返回 [-1, 1] 标准 8 维动作）。
 
         Brief:
-            作为 Reach 阶段的解析几何基座（1A）或 Residual PPO 的冻结 Base Policy。
-            先通过高空航点（xy_dist > 0.045m 且末端低于方块+0.095m 时抬高至 +0.10m）防扫碰，
-            再对准方块上方 PREGRASP_Z_OFFSET，并加入零空间回中正则化防止 Stage 2 关节顶限位。
+            结合 TRAC-IK 全局多初值求解与 mink 风格有界 QP 微分控制：
+            1. 远距离/高空航点阶段直接沿关节空间最短路径全速（MAX_DELTA_Q）直奔全局最优 q*；
+            2. 接近目标（<= 3.8cm）后切换 scipy.optimize.lsq_linear 有界 QP-IK，在硬关节限位下做闭环精修并匹配方块偏航角。
         """
         qidx = self._arm_qpos_idx[side]
         didx = self._arm_dof_idx[side]
@@ -593,28 +708,49 @@ class DualArmGraspEnv:
         obj = self.data.xpos[self._obj_body_id[side]]
 
         xy_dist = float(np.hypot(obj[0] - tip[0], obj[1] - tip[1]))
-        if xy_dist > 0.045 and tip[2] < obj[2] + 0.095:
-            target_pos = obj + np.array([0.0, 0.0, 0.10], dtype=np.float64)
+        if xy_dist > 0.065 and tip[2] < obj[2] + 0.055:
+            target_pos = obj + np.array([0.0, 0.0, 0.085], dtype=np.float64)
         else:
             target_pos = obj + np.array([0.0, 0.0, PREGRASP_Z_OFFSET], dtype=np.float64)
 
-        j7_xmat = self.data.xmat[self._j7_body_id[side]].reshape(3, 3)
-        des_x = np.array([0.15, 0.0, -0.988], dtype=np.float64)
-        des_x /= np.linalg.norm(des_x)
+        des_x, des_y = self._get_target_axes(side)
+        goal_sig = np.concatenate([target_pos, des_x, des_y])
+        cached = self._ik_goal_cache.get(side)
+        if cached is None or float(np.linalg.norm(goal_sig[:3] - cached[0][:3])) > 0.005 or float(np.linalg.norm(goal_sig[6:] - cached[0][6:])) > 0.15:
+            q_star = self._solve_global_ik(side, target_pos, des_x, des_y, q)
+            self._ik_goal_cache[side] = (goal_sig.copy(), q_star)
+        else:
+            q_star = cached[1]
 
-        pos_err = target_pos - tip
-        rot_err = np.cross(j7_xmat[:, 0], des_x)
-        err = np.concatenate([pos_err * 2.5, rot_err * 0.6])
+        dist_to_target = float(np.linalg.norm(target_pos - tip))
+        q_diff = q_star - q
+        if dist_to_target > 0.045 and float(np.max(np.abs(q_diff))) > 0.04:
+            # 阶段 A：关节空间全速直达 q*
+            dq = q_diff
+        else:
+            # 阶段 B：带硬关节限位与速度边界的有界 QP-IK 闭环精修（若 q* 有误差也由闭环兜底）
+            j7_xmat = self.data.xmat[self._j7_body_id[side]].reshape(3, 3)
+            pos_err = target_pos - tip
+            rot_err = np.cross(j7_xmat[:, 0], des_x) + 0.12 * np.cross(j7_xmat[:, 1], des_y)
 
-        jacp = np.zeros((3, self.model.nv), dtype=np.float64)
-        jacr = np.zeros((3, self.model.nv), dtype=np.float64)
-        mj.mj_jacSite(self.model, self.data, jacp, jacr, self._tip_site_id[side])
-        J = np.vstack([jacp[:, didx], jacr[:, didx]])
-        J_pinv = J.T @ np.linalg.inv(J @ J.T + 1e-2 * np.eye(6))
+            jacp = np.zeros((3, self.model.nv), dtype=np.float64)
+            jacr = np.zeros((3, self.model.nv), dtype=np.float64)
+            mj.mj_jacSite(self.model, self.data, jacp, jacr, self._tip_site_id[side])
 
-        dq_task = J_pinv @ err
-        dq_null = (np.eye(7) - J_pinv @ J) @ (0.08 * (HOME_Q[side] - q))
-        dq = dq_task + dq_null
+            A = np.vstack([
+                jacp[:, didx] * 8.0,
+                jacr[:, didx] * 1.1,
+                np.eye(7) * 0.03,
+            ])
+            b = np.concatenate([
+                pos_err * 8.0,
+                rot_err * 1.1,
+                0.03 * 0.05 * (HOME_Q[side] - q),
+            ])
+            lb = np.maximum(self._arm_qmin[side] - q, -MAX_DELTA_Q)
+            ub = np.minimum(self._arm_qmax[side] - q, MAX_DELTA_Q)
+            ub = np.maximum(ub, lb + 1e-6)
+            dq = _solve_box_qp(A, b, lb, ub)
 
         max_abs = float(np.max(np.abs(dq)))
         if max_abs > MAX_DELTA_Q:
