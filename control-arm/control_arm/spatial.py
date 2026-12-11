@@ -5,6 +5,7 @@ qpos and effective bounds. solve adapts named TCPs to backend/dual_arm_control.p
 ReachSphere derives a geometric outer reach from model.py's MuJoCo chain;
 runtime.py uses its radial excess for position acceptance and arrival.
 REACH_FIT_STEPS=8 and REACH_FIT_EPS=1e-6 m bound the link-length fit.
+If a PSO result misses the acceptance threshold, try bounded local refinement.
 Live retargeting accepts rechecked nearby samples (LIVE_TARGET_STEP=.03 m,
 LIVE_TARGET_ANGLE=10 degrees); larger changes discard the pending result.
 """
@@ -25,7 +26,8 @@ POSITION_ACCEPT = .008
 POSITION_ARRIVAL = .010
 ORIENTATION_ACCEPT = np.deg2rad(5.)
 REQUEST_INTERVAL = .12
-SOLVE_BUDGET = .30  # seconds, cooperative cancellation between generations
+SOLVE_BUDGET = .30  # seconds, shared by PSO and local refinement
+REFINE_ROUNDS = 4  # four existing Jacobian seed steps per round, only for inaccurate candidates
 LIVE_TARGET_STEP = .030
 LIVE_TARGET_ANGLE = np.deg2rad(10.)
 REACH_FIT_STEPS, REACH_FIT_EPS = 8, 1.e-6
@@ -206,14 +208,41 @@ def recheck(ik, scene, qpos, tcp, angles, target, limit, moved):
 
 
 def solve(job):
-    deadline = monotonic()+SOLVE_BUDGET
+    """Solve a frozen IKJob within the joint limits and cooperative time budget.
+
+    Return joint radians, position/angle residual, PSO generations, elapsed ms
+    and residual history. The caller still checks the candidate and the path.
+    """
+    started = monotonic()
+    deadline = started + SOLVE_BUDGET
+
+    def cancelled():
+        return job.cancel.is_set() or monotonic() >= deadline
+
     ik = ik_controller(job.scene, job.axes, job.tcp)
     ik.set_joint_limits(job.lower, job.upper)
     ik.data.qpos[:] = job.qpos
-    quaternion = job.target.quaternion
-    return solve_tracking_ik(
-        ik, np.asarray(job.target.xyz), ik.data.qpos[ik.qpos_ids].copy(), job.gain, job.recovery,
-        particles=job.particles, iterations=job.iterations,
-        quaternion=None if quaternion is None else np.asarray(quaternion),
-        angle_limit=ORIENTATION_ACCEPT,
-        cancel=lambda: job.cancel.is_set() or monotonic() > deadline)
+    xyz = np.asarray(job.target.xyz)
+    quaternion = None if job.target.quaternion is None else np.asarray(job.target.quaternion)
+    best, error, angle, steps, _, history = solve_tracking_ik(
+        ik, xyz, ik.data.qpos[ik.qpos_ids].copy(), job.gain, job.recovery,
+        particles=job.particles, iterations=job.iterations, quaternion=quaternion,
+        angle_limit=ORIENTATION_ACCEPT, cancel=cancelled)
+
+    def score(distance, angular):
+        return max(distance / POSITION_ACCEPT, 0. if angular is None else angular / ORIENTATION_ACCEPT)
+
+    # The swarm optimizes a regularized cost with a local warm start. Its best
+    # particle can still miss the Cartesian gate, especially on a long move.
+    candidate, best_score = best, score(error, angle)
+    for _ in range(REFINE_ROUNDS):
+        if best_score <= 1. or cancelled():
+            break
+        candidate = tracking_seed(ik, candidate, xyz, 1., quaternion)
+        point = ik.forward_kinematics(candidate)
+        distance, angular = target_error(point, job.scene.pose(ik.data, job.tcp)[:3, :3], job.target)
+        candidate_score = score(distance, angular)
+        if candidate_score < best_score:
+            best, error, angle, best_score = candidate, distance, angular, candidate_score
+            history.append(error)
+    return best, error, angle, steps, (monotonic() - started) * 1000, history

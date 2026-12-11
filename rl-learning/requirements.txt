@@ -1,0 +1,7 @@
+Gymnasium==1.2.3
+gymnasium-robotics==1.4.2
+stable-baselines3==2.8.0
+PettingZoo==1.28.0
+ImageIO==2.38.2
+pandas==3.1.2
+tzdata==2026.6

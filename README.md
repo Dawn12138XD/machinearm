@@ -2,6 +2,8 @@
 
 日常使用入口是 `control-arm/start.bat`。新目录自带 PySide6 控制平台、独立训练工具、arm4 模型与网格、PPO/SAC、双目定位和 STM32H723 固件。程序从本目录读资源，可把整个 `control-arm/` 搬到独立位置运行。环境使用 `D:\software\Anaconda\envs\t88\python.exe`，工程入口、菜单和实机标定顺序见工作台说明。[control-arm/start.bat:1](control-arm/start.bat#L1) · [control-arm/README.md:1](control-arm/README.md#L1)
 
+[工程代码地图](CODE_MAP.md) · [Control2 操作指南](control2/README.md)
+
 ## 工作台入口
 
 | 任务 | 入口和模块 |
@@ -10,15 +12,15 @@
 | 关节、PSO、PPO/SAC | 关节输入、空间目标和算法提交给每臂控制权管理器。训练从菜单 **5** 或 `python -m control_arm.training` 独立启动。 [control-arm/control_arm/runtime.py:147](control-arm/control_arm/runtime.py#L147) · [control-arm/control_arm/training.py:199](control-arm/control_arm/training.py#L199) |
 | 双目 | 菜单 **3** 打开双臂仿真。左侧三维视口显示相机和黄色感知球，右侧上下排列左右 RGB。框选并定位成功后显示同帧真值、解算坐标、差值范数、检测置信度和青色目标框。 [control-arm/control_arm/pages.py:1177](control-arm/control_arm/pages.py#L1177) |
 | 实机串口与标定 | 菜单 **4 → 1** 连接 COM 后，使用板卡 Flash 将已标定的单臂映射到三维视口。菜单 **4 → 2** 打开双臂，分别连接、加载各臂标定。菜单 **1 → 2** 查询七轴原始角。[标定数据流](control-arm/README.md#数据流与实现) |
-| Control2 姿态映射与限幅 | 双击 [control2/start.bat:31](control2/start.bat#L31) 选 **2**，或从工作台选 **7**。预览双臂夹爪，连接后只读回读，分别保存映射与限幅。 [Control2 数据流与实现](control2/README.md#数据流与实现) |
-| Control2 实机关节角度控制 | 双击 [control2/start.bat:27](control2/start.bat#L27) 选 **1**，或从工作台选 **8**／**4 → 3**。分别连接两臂。没有有效上位机限幅时按板端 Flash 与模型行程交集限位，仍可使能并拖动目标滑块；完成标定后保留并优先使用上位机有效限幅。 [Control2 数据流与实现](control2/README.md#数据流与实现) |
+| Control2 姿态映射与限幅 | 双击 [control2/start.bat:31](control2/start.bat#L31) 选 **2**，或从工作台选 **7**。预览双臂夹爪，连接后只读回读，分别保存映射与限幅。 [Control2 数据流与实现](control2/CODE_MAP.md#核心数据流) |
+| Control2 实机关节角度控制 | 双击 [control2/start.bat:27](control2/start.bat#L27) 选 **1**，或从工作台选 **8**／**4 → 3**。分别连接两臂。没有有效上位机限幅时按板端 Flash 与模型行程交集限位，仍可使能并拖动目标滑块；完成标定后保留并优先使用上位机有效限幅。 [Control2 数据流与实现](control2/CODE_MAP.md#核心数据流) |
 | 模型、档案和导出 | 模型页导入 MJCF/URDF，编辑组件树、控制组和固定 TCP，按采样时刻查询坐标。选择版本可先核验文件、模型、设备及算法兼容性，然后显式加载。监测输出带会话和单位的 CSV/JSON，加载场景会保存前一会话的曲线缓冲。 [工作台装配操作](control-arm/README.md#组件树装配) · [control-arm/control_arm/model.py:241](control-arm/control_arm/model.py#L241) · [control-arm/control_arm/compatibility.py:57](control-arm/control_arm/compatibility.py#L57) |
 
-Control2 的一次性 XYZ 点位执行接入方案见 [PSO 空间点位控制软件设计](control2/PSO空间点位控制软件设计.md)。
+Control2 菜单 **3** 打开一次性 XYZ 点位控制，默认纯软件仿真。交互与执行约定见 [PSO 空间点位控制软件设计](control2/PSO空间点位控制软件设计_双模式完整版.md)。
 
 工作台的界面、算法、状态与执行文件按功能列在 [Control Arm 数据流与实现](control-arm/README.md#数据流与实现)。鼠标按键、PSO 开始及双目框选顺序见 [PSO 目标球与双目框选](control-arm/README.md#pso-目标球与双目框选)。
 
-Control2 在默认双臂夹爪场景中可用原版达妙 H7 逐轴控制。已保存匹配的设备和电机 ID 时，即使上位机限幅尚未完成，也可从菜单 **1** 连接后使能，按板端 Flash 软限位与模型行程交集限位并拖动目标滑块。从菜单 **2** 验证映射并保存本地上下限和安全余量，失能并释放串口后从菜单 **1** 重连，已保存的限幅会保留并优先用于位置控制。原版使用 USB 序列号匹配档案、`0x81` 反馈和 `0x01` 使能，扩展版使用 `0x84` 反馈和受保护指令。实机串口可用诊断入口核对心跳、状态、Flash 与逐轴命令的拒绝应答。[control2/h7_link.py:51](control2/h7_link.py#L51) · [Control2 数据流与实现](control2/README.md#数据流与实现) · [实机发送和应答核验](control2/README.md#实机发送和应答核验)
+Control2 在默认双臂夹爪场景中可用原版达妙 H7 逐轴控制。已保存匹配的设备和电机 ID 时，即使上位机限幅尚未完成，也可从菜单 **1** 连接后使能，按板端 Flash 软限位与模型行程交集限位并拖动目标滑块。从菜单 **2** 验证映射并保存本地上下限和安全余量，失能并释放串口后从菜单 **1** 重连，已保存的限幅会保留并优先用于位置控制。原版使用 USB 序列号匹配档案、`0x81` 反馈和 `0x01` 使能，扩展版使用 `0x84` 反馈和受保护指令。实机串口可用诊断入口核对心跳、状态、Flash 与逐轴命令的拒绝应答。[control2/h7_link.py:51](control2/h7_link.py#L51) · [Control2 数据流与实现](control2/CODE_MAP.md#核心数据流) · [实机发送和应答核验](control2/H7_PROTOCOL.md#实机发送和应答核验)
 
 从 `control-arm/start.bat` 选 **4 → 1** 进入 `arm4` 单臂实机。在硬件页选实际 COM 并连接。原版 H7 的 `0x81` 反馈支持查看原始角与三维姿态。带身份和 CAN 年龄的 `0x84` 支持工作台运动。需要运动时，连接并核验设备档案，加载已有标定或保存 H7 运动标定，再确认零位、使能所需轴并提交目标。选 **4 → 2** 或 **1 → 3** 进入 `arm4_final_gripper` 双臂实机，分别加载两臂标定，双臂运动使用两侧新鲜反馈。[control-arm/start.bat:94](control-arm/start.bat#L94) · [实机操作说明](control-arm/README.md#实机连接标定与存零) · [固件协议](control-arm/firmware/README.md#串口协议)
 

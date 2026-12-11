@@ -1,0 +1,18 @@
+# Verified with Windows Anaconda t88 (Python 3.11+ recommended).
+# Use the preinstalled t88 Torch build to retain its CUDA support.
+mujoco==3.4.0
+numpy>=1.25,<3
+scipy>=1.12,<2
+PySide6-Essentials>=6.8,<7
+pyqtgraph==0.14.0
+pyserial==3.5
+PyYAML>=6,<7
+torch>=2.5,<3
+gymnasium>=1.0,<2
+ultralytics>=8.3,<9
+lap>=0.5,<1
+onnx>=1.17,<2
+onnxruntime>=1.20,<2
+tensorboard>=2.17,<3
+trimesh>=4.6,<6
+fast-simplification>=0.1,<1

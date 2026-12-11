@@ -1,0 +1,68 @@
+<?xml version="1.0" ?>
+<mujoco model="arm4">
+  <compiler angle="radian" meshdir="meshes"/>
+  <asset>
+    <mesh name="base_link" content_type="model/obj" file="base_link.obj"/>
+    <mesh name="joint1" content_type="model/obj" file="joint1.obj"/>
+    <mesh name="joint2" content_type="model/obj" file="joint2.obj"/>
+    <mesh name="joint3" content_type="model/obj" file="joint3.obj"/>
+    <mesh name="joint4" content_type="model/obj" file="joint4.obj"/>
+    <mesh name="joint5" content_type="model/obj" file="joint5.obj"/>
+    <mesh name="joint6" content_type="model/obj" file="joint6.obj"/>
+    <mesh name="joint7" content_type="model/obj" file="joint7.obj"/>
+  </asset>
+  <worldbody>
+    <body name="base_link" pos="0 0 0.35">
+      <geom type="mesh" contype="1" conaffinity="0" group="1" rgba="0.25 0.25 0.25 1" mesh="base_link"/>
+      <body name="joint1" pos="0 0 0.0717" quat="0.247594 0 0 0.968864">
+        <inertial pos="0.00129168 -0.0055834 -0.00371204" quat="0.377069 0.553669 0.173743 0.721861" mass="0.506844" diaginertia="0.000578702 0.000493777 0.000475381"/>
+        <joint name="joint1" pos="0 0 0" axis="0 0 1" range="-3.14159 3.14159" actuatorfrcrange="-100 100"/>
+        <geom type="mesh" contype="1" conaffinity="0" group="1" rgba="0.15 0.45 0.85 1" mesh="joint1"/>
+        <body name="joint2" pos="-0.004002 0.035777 0.063151" quat="0.706009 -0.706011 -0.0393656 0.0393654">
+          <inertial pos="0.00121104 -0.0229299 -0.0233508" quat="0.442327 0.55565 -0.527489 0.466213" mass="0.562933" diaginertia="0.000617206 0.000453393 0.000390899"/>
+          <joint name="joint2" pos="0 0 0" axis="0 0 1" range="-1.91986 1.91986" actuatorfrcrange="-100 100"/>
+          <geom type="mesh" contype="1" conaffinity="0" group="1" rgba="0.92 0.92 0.92 1" mesh="joint2"/>
+          <body name="joint3" pos="0.0033479 -0.063912 -0.027" quat="0.512901 0.486756 0.512903 -0.486757">
+            <inertial pos="-0.00265104 -0.00300167 0.0795518" quat="0.941823 0.0964019 -0.0340702 -0.32018" mass="0.16859" diaginertia="0.000387158 0.000376196 0.000144331"/>
+            <joint name="joint3" pos="0 0 0" axis="0 0 1" range="-3.14159 3.14159" actuatorfrcrange="-100 100"/>
+            <geom type="mesh" contype="1" conaffinity="0" group="1" rgba="0.15 0.45 0.85 1" mesh="joint3"/>
+            <body name="joint4" pos="0.016385 0.020874 0.154" quat="0.671965 -0.6645 0.241746 -0.220138">
+              <inertial pos="-0.00224899 -0.0370174 -0.022923" quat="0.317879 0.616037 -0.655821 0.298914" mass="0.307003" diaginertia="0.000196925 0.000184417 0.000136446"/>
+              <joint name="joint4" pos="0 0 0" axis="0 0 -1" range="-1.74533 1.74533" actuatorfrcrange="-100 100"/>
+              <geom type="mesh" contype="1" conaffinity="0" group="1" rgba="0.92 0.92 0.92 1" mesh="joint4"/>
+              <body name="joint5" pos="-0.005221 -0.087845 -0.028303" quat="0.678527 0.665528 -0.238903 0.198997">
+                <inertial pos="-0.00549761 0.000732034 0.0339584" quat="0.548581 0.485959 -0.514053 0.445705" mass="0.13856" diaginertia="9.15781e-05 7.70296e-05 5.18917e-05"/>
+                <joint name="joint5" pos="0 0 0" axis="0 0 -1" range="-3.14159 3.14159" actuatorfrcrange="-100 100"/>
+                <geom type="mesh" contype="1" conaffinity="0" group="1" rgba="0.15 0.45 0.85 1" mesh="joint5"/>
+                <body name="joint6" pos="0.024319 -0.0032074 0.038" quat="0.483092 -0.448769 0.54645 -0.516353">
+                  <inertial pos="0.00307354 -0.063181 -0.0214954" quat="0.610376 0.79102 -0.030611 0.0281482" mass="0.276799" diaginertia="0.000417425 0.000395457 0.000162397"/>
+                  <joint name="joint6" pos="0 0 0" axis="0 0 -1" range="-1.46608 1.46608" actuatorfrcrange="-100 100"/>
+                  <geom type="mesh" contype="1" conaffinity="0" group="1" rgba="0.92 0.92 0.92 1" mesh="joint6"/>
+                  <body name="joint7" pos="0.037327 -0.11743 -0.0266" quat="-0.0127311 0.705813 0.0427552 0.706992">
+                    <inertial pos="3.78158e-06 -2.71855e-06 -0.019027" quat="-0.238118 0.665952 0.237842 0.665761" mass="0.0774909" diaginertia="3.05923e-05 2.16683e-05 2.16374e-05"/>
+                    <joint name="joint7" pos="0 0 0" axis="0 0 -1" range="-3.14159 3.14159" actuatorfrcrange="-100 100"/>
+                    <geom type="mesh" contype="1" conaffinity="0" group="1" rgba="0.15 0.45 0.85 1" mesh="joint7"/>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <option timestep="0.002" integrator="implicitfast"/>
+  <default>
+    <joint damping="0.5" armature="0.05" frictionloss="0.1"/>
+    <geom solref="0.01 1.0" solimp="0.9 0.95 0.001"/>
+  </default>
+  <actuator>
+    <position name="joint1_pos" joint="joint1" kp="80.0" kv="8.0" ctrlrange="-3.14159 3.14159"/>
+    <position name="joint2_pos" joint="joint2" kp="80.0" kv="8.0" ctrlrange="-1.91986 1.91986"/>
+    <position name="joint3_pos" joint="joint3" kp="50.0" kv="5.0" ctrlrange="-3.14159 3.14159"/>
+    <position name="joint4_pos" joint="joint4" kp="30.0" kv="3.0" ctrlrange="-1.74533 1.74533"/>
+    <position name="joint5_pos" joint="joint5" kp="15.0" kv="2.0" ctrlrange="-3.14159 3.14159"/>
+    <position name="joint6_pos" joint="joint6" kp="10.0" kv="1.0" ctrlrange="-1.46608 1.46608"/>
+    <position name="joint7_pos" joint="joint7" kp="5.0" kv="0.5" ctrlrange="-3.14159 3.14159"/>
+  </actuator>
+</mujoco>

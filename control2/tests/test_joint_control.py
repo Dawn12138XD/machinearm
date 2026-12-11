@@ -1,9 +1,11 @@
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from io import StringIO
 from math import degrees
 from pathlib import Path
 from struct import pack, unpack
 import tempfile
+from threading import Event
 from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
@@ -255,6 +257,9 @@ class TestJointControl(unittest.TestCase):
         self.assertFalse(self.win.resume_button.isEnabled())
         board.reply_feedback = True
         self.wait(self.win.resume_button.isEnabled)
+        self.win.spatial.home_button.click()
+        self.assertIn("恢复目标控制", self.win.spatial.status.text())
+        self.assertIsNone(self.win.spatial.future)
         self.win.resume_button.click()
         self.wait(self.win.send_button.isEnabled)
         self.assertEqual(row.target_text.text(), "6.000° · 暂存")
@@ -264,6 +269,118 @@ class TestJointControl(unittest.TestCase):
         self.assertNotIn(0x2A, commands[commands.index(0x2C):])
         row.target.setValue(-3000)
         self.wait(lambda: self.commands().count(0x2A) > commands.count(0x2A))
+
+    def test_normal_hold_returns_to_active_after_hardware_confirmation(self):
+        self.connect(1)
+        self.enable()
+        control = self.win.links["left"].control
+        row = self.win.rows[self.LEFT]
+        row.target.setValue(12000)
+        self.wait(lambda: 0x2A in self.commands())
+        control.hold()
+        self.wait(lambda: 0x2C in self.commands() and control.snapshot.phase == "active")
+        self.assertFalse(control.snapshot.can_resume)
+        self.assertFalse(control.targets)
+        self.assertNotIn(0x02, self.commands())
+        before = self.commands().count(0x2A)
+        row.target.setValue(-3000)
+        self.wait(lambda: self.commands().count(0x2A) > before)
+        control.hold(fault=True)
+        self.wait(lambda: control.snapshot.phase == "locked")
+        control.hold()
+        self.wait(lambda: control.snapshot.can_resume)
+        self.assertFalse(control.snapshot.joints[self.LEFT].editable)
+
+    def test_blocked_hold_rejects_new_targets_and_does_not_replay_drafts(self):
+        self.connect(1)
+        self.enable()
+        win = self.win
+        control = win.links["left"].control
+        board = self.boards["COM801"]
+        row = win.rows[self.LEFT]
+        row.target.setValue(12000)
+        self.wait(lambda: 0x2A in self.commands())
+        holding, acknowledge = Event(), Event()
+        write = board.write
+
+        def delay_hold_ack(data):
+            if data[2] == 0x2C:
+                holding.set()
+                if not acknowledge.wait(5.):
+                    raise OSError("test did not release hold ACK")
+            return write(data)
+
+        with patch.object(board, "write", side_effect=delay_hold_ack):
+            control.hold()
+            try:
+                self.wait(holding.is_set)
+                self.assertTrue(control.snapshot.joints[self.LEFT].editable)
+                with self.assertRaises(ValueError):
+                    control.target(self.LEFT, 3.)
+                for home in (False, True):
+                    with self.subTest(home=home), self.assertRaises(ValueError):
+                        control.spatial_target({self.LEFT: 0. if home else 5.},
+                                               control.snapshot, lambda _: False)
+                for button in (win.spatial.start_button, win.spatial.home_button):
+                    button.click()
+                    self.assertIn("正在确认保持", win.spatial.status.text())
+                    self.assertIsNone(win.spatial.future)
+                row.target.setValue(3000)
+                self.assertEqual(win.links["left"].drafts[self.LEFT], 3.)
+                self.assertFalse(control._pending)
+                references = self.commands().count(0x2A)
+            finally:
+                acknowledge.set()
+            self.wait(lambda: control.snapshot.phase == "active" and 0x2C in self.commands())
+            recovered_at = control.snapshot.feedback_at
+            self.wait(lambda: control.snapshot.feedback_at >= recovered_at + .15)
+            self.assertEqual(self.commands().count(0x2A), references)
+            self.assertFalse(control.targets)
+            self.wait(win.send_button.isEnabled)
+            win.send_button.click()
+            self.wait(lambda: self.commands().count(0x2A) > references)
+            self.assertEqual(control.targets[self.LEFT], 3.)
+
+    def test_unacknowledged_normal_hold_locks_control(self):
+        self.connect(1)
+        self.enable()
+        control = self.win.links["left"].control
+        self.boards["COM801"].reject = 0x2C
+        control.hold()
+        self.wait(lambda: control.snapshot.phase == "locked")
+        self.assertIn(0x2C, self.commands())
+        self.assertFalse(control.snapshot.joints[self.LEFT].editable)
+        with self.assertRaises(ValueError):
+            control.target(self.LEFT, 3.)
+
+    def test_spatial_preflight_does_not_reserve_and_occupied_controller_rejects(self):
+        control = self.win.links["left"].control
+        axis = replace(control.snapshot.joints[self.LEFT], editable=True, bounds=(-10., 10.))
+        control.bounds = {self.LEFT: axis.bounds}
+        control.phase = "active"
+        snapshot = replace(control.snapshot, phase="active", motion_idle=True,
+                           position_keys=(self.LEFT,), joints={self.LEFT: axis})
+        control.snapshot = snapshot
+        goal = {self.LEFT: 0.}
+
+        control.check_spatial_ready(tuple(goal), snapshot)
+        control.hold()
+        with self.assertRaisesRegex(ValueError, "正在确认保持"):
+            control.spatial_target(goal, snapshot, lambda _: False)
+        self.assertFalse(control._pending)
+
+        # Emulate a fresh active snapshot after confirmed holding.
+        control._intent = None
+        control.snapshot = replace(snapshot)
+        with self.assertRaisesRegex(ValueError, "控制状态已变化"):
+            control.spatial_target(goal, snapshot, lambda _: False)
+        control.spatial_target(goal, control.snapshot, lambda _: False)
+        # Isolate ownership from the mailbox gate, as after a curve has ended.
+        control._pending.clear()
+        with self.assertRaisesRegex(ValueError, "已有空间任务占用"):
+            control.spatial_target(goal, control.snapshot, lambda _: False)
+        control.release_spatial()
+        control.spatial_target(goal, control.snapshot, lambda _: False)
 
     def test_offline_draft_requires_explicit_send_and_is_clamped(self):
         board = self.original_h7()

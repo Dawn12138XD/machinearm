@@ -17,6 +17,7 @@ from .joint_editor import JointEditor
 from .model import GROUP_LABELS, import_model
 from .policy import ROOT as POLICY_ROOT
 from .records import ROOT
+from .runtime import CAL_MIN_JOINT_DELTA_DEG
 from .widgets import JointRow, Page, button, label, row, silent, spin
 
 
@@ -505,34 +506,59 @@ class CalibrationPage(Page):
         self.preview_layout = W.QGridLayout(self.preview_box)
         self.preview = []
         manual.addWidget(self.preview_box)
-        manual.addLayout(row(button("采集第一参考姿态", lambda: window.group_call("capture_mapping", False)),
-                                  button("采集第二点／补齐各轴", lambda: window.group_call("capture_mapping", True))))
-        self.mapping = label("等待开始标定")
+        self.record_zero = button("确认并记录标定零位", self.capture_zero, True)
+        manual.addWidget(self.record_zero)
+        self.mapping = label("进入标定预览后，先将模型调到与实体零位一致的姿态。")
         manual.addWidget(self.mapping)
-        self.table = W.QTableWidget(7, 6)
-        self.table.setHorizontalHeaderLabels(["电机轴", "反馈 °", "方向 ±1", "倍率", "电机下限 °", "电机上限 °"])
+        self.direction_box = W.QGroupBox("逐轴采集正向和负向")
+        directions = W.QVBoxLayout(self.direction_box)
+        directions.addWidget(label("选轴并填转角绝对值。可先按预计角度预览。按模型 q 增大或减小的方向移动实体轴，保持其余轴在零位。停稳后填实测转角，点击对应的采集按钮。"))
+        self.sample_axis = W.QComboBox()
+        self.sample_axis.addItems([f"J{i+1}" for i in range(7)])
+        self.sample_angle = spin(0., 360., decimals=2, step=.25)
+        self.sample_angle.setSpecialValueText("待填写")
+        self.sample_angle.setSuffix("°")
+        self.sample_angle.setAccessibleName("距零位的实测关节转角")
+        self.sample_angle.setToolTip(f"输入实际测得的关节转角，最少 {CAL_MIN_JOINT_DELTA_DEG:g}°。")
+        directions.addLayout(row(label("实体轴"), self.sample_axis, label("距零位的实测关节转角"), self.sample_angle))
+        directions.addLayout(row(button("预览正向", lambda: self.direction(1, False)),
+                                 button("预览负向", lambda: self.direction(-1, False)),
+                                 button("采集正向", lambda: self.direction(1, True)),
+                                 button("采集负向", lambda: self.direction(-1, True))))
+        manual.addWidget(self.direction_box)
+        self.table = W.QTableWidget(7, 7)
+        self.table.setHorizontalHeaderLabels(["电机轴", "反馈 °", "正向 Δ°", "负向 Δ°",
+                                              "方向×倍率", "电机下限 °", "电机上限 °"])
+        for column in (2, 3):
+            self.table.horizontalHeaderItem(column).setToolTip("该方向采样时，电机反馈相对零位的变化（°）")
         self.table.horizontalHeader().setSectionResizeMode(W.QHeaderView.ResizeMode.Stretch)
         self.table.setMinimumHeight(265)
         self.edits = []
         for i in range(7):
-            self.table.setItem(i, 0, W.QTableWidgetItem(f"J{i+1}"))
-            self.table.setItem(i, 1, W.QTableWidgetItem("—"))
-            self.edits.append([])
-            for k, value in enumerate(("1", "1", "", "")):
-                box = W.QLineEdit(value)
-                self.table.setCellWidget(i, k+2, box)
-                self.edits[i].append(box)
+            for column, value in enumerate((f"J{i+1}", "—", "—", "—", "—")):
+                item = W.QTableWidgetItem(value)
+                item.setFlags(item.flags() & ~C.Qt.ItemFlag.ItemIsEditable)
+                self.table.setItem(i, column, item)
+            edits = [W.QLineEdit(), W.QLineEdit()]
+            for column, edit in enumerate(edits, 5):
+                self.table.setCellWidget(i, column, edit)
+            self.edits.append(edits)
+        self.sample_axis.currentIndexChanged.connect(lambda slot: self.table.selectRow(slot))
+        self.table.currentCellChanged.connect(lambda row, *_: self.sample_axis.setCurrentIndex(row) if row >= 0 else None)
         manual.addWidget(self.table)
-        manual.addLayout(row(button("采集所选轴下限", lambda: self.capture_limit(2)),
-                                  button("采集所选轴上限", lambda: self.capture_limit(3)),
-                                  button("载入旧限位与倍率", self.seed_legacy)))
+        self.limit_buttons = (button("采集所选轴下限", lambda: self.capture_limit(0)),
+                              button("采集所选轴上限", lambda: self.capture_limit(1)),
+                              button("载入旧电机限位", self.seed_legacy))
+        manual.addLayout(row(*self.limit_buttons))
         self.margin = W.QLineEdit()
         self.margin.setPlaceholderText("填写一项或七项，如按轴填写时用逗号分隔")
-        self.use_measured = W.QCheckBox("采用两点实测方向和倍率")
         manual.addLayout(row(label("关节制动余量 °"), self.margin))
-        manual.addWidget(self.use_measured)
-        manual.addLayout(row(button("保存完整标定", self.save, True),
-                                  button("一键更新软件零位", self.fast)))
+        self.save_button = button("保存完整标定", self.save, True)
+        self.fast_button = button("一键更新软件零位", self.fast)
+        manual.addLayout(row(self.save_button, self.fast_button))
+        for control in (self.exit, self.record_zero, self.preview_box, self.direction_box,
+                        self.save_button, self.fast_button, self.margin, *self.limit_buttons):
+            control.setEnabled(False)
         self.finish()
         self.was_preview = False
 
@@ -567,6 +593,7 @@ class CalibrationPage(Page):
     def refresh(self, view, group):
         arm = view.arms[group]
         active = view.preview_group == group
+        draft = view.calibration_draft if active else None
         connected = view.mode == "hardware" and (arm.identity or arm.legacy_feedback)
         ready = connected and arm.device and arm.identity and view.preview_group is None
         board = self.flash_report if arm.flash_busy else arm.board_calibration
@@ -594,24 +621,47 @@ class CalibrationPage(Page):
         self.exit.setVisible(active)
         self.enter.setEnabled(bool(ready and not arm.flash_busy))
         self.exit.setEnabled(active)
-        self.preview_box.setEnabled(active)
+        self.record_zero.setEnabled(active and draft is None)
+        self.preview_box.setEnabled(active and draft is None)
+        self.direction_box.setEnabled(draft is not None)
+        self.margin.setEnabled(draft is not None)
+        for control in self.limit_buttons:
+            control.setEnabled(draft is not None)
+        self.fast_button.setEnabled(active and arm.calibration is not None and draft is None)
+        complete = sum(draft.slope(i) is not None for i in range(7)) if draft else 0
+        self.save_button.setEnabled(complete == 7)
+        if draft:
+            stage = ("七轴方向已核验。填好电机限位与制动余量，将实体七轴恢复到标定零位后保存。"
+                     if complete == 7 else f"已记录标定零位。已核验 {complete}/7 轴。换轴前将上一轴恢复到零位。")
+            self.mapping.setText(stage + " 如需重设零位，请退出预览后重来。")
+        elif active:
+            self.mapping.setText("先将实体臂摆到选定零位，并用上方角度框对齐模型，再点「确认并记录标定零位」。")
+        else:
+            self.mapping.setText("进入标定预览后，先将模型调到与实体零位一致的姿态。")
         if active and not self.was_preview:
+            self.sample_angle.setValue(0.)
+            self.sample_axis.setCurrentIndex(0)
+            self.table.selectRow(0)
+            current = arm.calibration
+            for i, edits in enumerate(self.edits):
+                values = (current.motor_min[i], current.motor_max[i]) if current else ("", "")
+                for edit, value in zip(edits, values):
+                    edit.setText(f"{value:.6g}" if current else "")
+            self.margin.setText(", ".join(f"{angle:.6g}" for angle in np.rad2deg(current.margin)) if current else "")
+        if active and (not self.was_preview or draft is not None):
             for (widget, slider), joint in zip(self.preview, view.scene.axes[group]):
                 with silent(widget):
                     widget.setValue(np.rad2deg(view.qpos[joint.qpos]))
                 self.sync_slider(slider, widget.value(), np.rad2deg(joint.lower), np.rad2deg(joint.upper))
-            current = arm.calibration
-            if current:
-                for i, values in enumerate(zip(current.direction, current.ratio, current.motor_min,
-                                               current.motor_max)):
-                    for edit, value in zip(self.edits[i], values):
-                        edit.setText(f"{value:.6g}")
-                self.margin.setText(", ".join(f"{angle:.6g}" for angle in np.rad2deg(current.margin)))
         self.was_preview = active
         for i in range(7):
             state = arm.raw[i] if i < len(arm.raw) else None
             text = f"{state.position_deg:.2f}" if state and state.state != CAN_OFFLINE else "—"
             self.table.item(i, 1).setText(text)
+            for column, sample in enumerate(draft.samples[i] if draft else (None, None), 2):
+                self.table.item(i, column).setText(f"{sample.motor_deg:+.3f}" if sample else "—")
+            slope = draft.slope(i) if draft else None
+            self.table.item(i, 4).setText(f"{int(np.sign(slope)):+d} × {abs(slope):.4g}" if slope is not None else "—")
 
     def show_flash_axis(self):
         board = self.flash_report
@@ -643,16 +693,20 @@ class CalibrationPage(Page):
             if confirm(self, f"确认 J{slot+1} 的新范围位于实体臂安全行程内。板卡会写入七轴限位。"):
                 self.window.group_call("save_board_limits", limits)
 
+    def capture_zero(self):
+        self.window.group_call("capture_calibration_zero", [widget.value() for widget, _ in self.preview])
+
+    def direction(self, sign, capture):
+        self.sample_angle.interpretText()
+        method = "capture_calibration_direction" if capture else "preview_calibration_direction"
+        self.window.group_call(method, self.sample_axis.currentIndex(), sign*self.sample_angle.value())
+
     def adjust(self):
         self.window.group_call("adjust_preview", [widget.value() for widget, _ in self.preview],
                                latest=("preview", self.window.group))
 
     def capture_limit(self, column):
-        i = self.table.currentRow()
-        if i >= 0:
-            self.window.call("capture_limit", self.window.group, i, ui_column=column)
-        else:
-            self.window.notice("请先在表格选择对应的电机轴")
+        self.window.group_call("capture_limit", self.sample_axis.currentIndex(), ui_column=column)
 
     def seed_legacy(self):
         path = choose_file(self, "选择旧标定 JSON", "JSON (*.json)", ROOT / "legacy")
@@ -663,16 +717,15 @@ class CalibrationPage(Page):
         side, ok = W.QInputDialog.getItem(self, "来源臂", "选择旧标定所在侧", selectable, editable=False)
         if ok:
             try:
-                _, direction, ratio, lo, hi = legacy_seed(path, side, [0.]*7)
+                _, _, _, lo, hi = legacy_seed(path, side, [0.]*7)
             except (KeyError, OSError, ValueError, TypeError) as error:
                 self.window.notice(str(error))
                 return
-            for i, values in enumerate(zip(direction, ratio,
-                                            lo if lo is not None else [None]*7,
+            for i, values in enumerate(zip(lo if lo is not None else [None]*7,
                                             hi if hi is not None else [None]*7)):
                 for edit, value in zip(self.edits[i], values):
                     edit.setText(f"{value:.6g}" if value is not None and np.isfinite(value) else "")
-            self.mapping.setText("已导入旧行程与倍率，请重新采集第一点并核验零位")
+            self.window.notice("已填入旧电机限位，请核对其适用于当前实体臂和电机基准")
 
     def save(self):
         try:
@@ -684,18 +737,13 @@ class CalibrationPage(Page):
             if len(margin) != 7:
                 raise ValueError()
         except ValueError:
-            self.window.notice("方向、倍率、行程和余量需填写数值，余量填写一项或七项")
+            self.window.notice("电机限位和制动余量需填写数值，余量填写一项或七项")
             return
-        self.window.group_call("save_calibration", *np.array(values).T, margin,
-                               use_measured=self.use_measured.isChecked())
+        self.window.group_call("save_calibration", *np.array(values).T, margin)
 
     def fast(self):
         if confirm(self, "确认实体臂已失能并静止在原标定参考姿态。将记录当前电机角作为软件零位。"):
-            self.window.group_call("save_calibration", (), (), (), (), (), fast=True)
-
-    def mapping_result(self, second, values):
-        text = ", ".join("—" if not np.isfinite(v) else f"{v:.3f}" for v in values)
-        self.mapping.setText(("已采集方向×倍率  " if second else "已锁定电机参考角  ") + text)
+            self.window.group_call("save_calibration", fast=True)
 
 
 class MonitorPage(Page):

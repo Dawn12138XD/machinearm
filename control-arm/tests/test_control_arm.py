@@ -726,10 +726,14 @@ class TestPlatform(unittest.TestCase):
             wire = FirmwareLoop.instances[-1]
             r.register_device("arm", "fixture")
             r.begin_calibration("arm")
-            r.adjust_preview("arm", [0., 0., 0., 0., 0., 0., 0.])
-            r.capture_mapping("arm")
-            captured = r.save_calibration("arm", [-1, 1, 1, 1, 1, 1, 1], [2, 1, 1, 1, 1, 1, 1],
-                                          [-80]*7, [80]*7, [2]*7)
+            r.capture_calibration_zero("arm", [0.]*7)
+            for axis, slope in enumerate((-2., 1., 1., 1., 1., 1., 1.)):
+                for angle in (3., -3., 0.):
+                    wire.raw[axis] = slope*angle
+                    self.assertTrue(wait_for(lambda: arm.serial.feedback.states[axis].position_deg == slope*angle))
+                    if angle:
+                        r.capture_calibration_direction("arm", axis, angle)
+            captured = r.save_calibration("arm", [-80]*7, [80]*7, [2]*7)
             r.tick()
             self.assertEqual(r.data.time, 0)
             r.enable("arm", True, 0)
@@ -782,15 +786,56 @@ class TestPlatform(unittest.TestCase):
         runtime.adjust_preview("arm", model_zero)
         np.testing.assert_array_equal(runtime.data.qpos, original)
         np.testing.assert_allclose(runtime.preview.qpos[[j.qpos for j in arm.axes]], np.deg2rad(model_zero))
-        runtime.capture_mapping("arm")
+        with self.assertRaisesRegex(ValueError, "先记录"):
+            runtime.capture_calibration_direction("arm", 0, 3.)
+        runtime.capture_calibration_zero("arm", model_zero)
+        runtime.preview_calibration_direction("arm", 0, 3.)
+        np.testing.assert_allclose(runtime.preview.qpos[[j.qpos for j in arm.axes]],
+                                   np.deg2rad(model_zero + np.r_[3., [0.]*7]))
+        np.testing.assert_array_equal(runtime.data.qpos, original)
+        with self.assertRaisesRegex(ValueError, "七轴的正向和负向"):
+            runtime.save_calibration("arm", [-80]*7, [80]*7, [2]*7)
+        with self.assertRaisesRegex(ValueError, "角变化不足"):
+            runtime.capture_calibration_direction("arm", 0, 3.)
         slopes = np.array([-2., 1.5, 1., 1., 1., 1., 1.])
-        wire.raw = slopes*3.
-        self.assertTrue(wait_for(lambda: arm.serial.feedback.states[0].position_deg == -6.))
-        runtime.adjust_preview("arm", model_zero+np.r_[[3.]*7, 0.])
-        np.testing.assert_allclose(runtime.capture_mapping("arm", second=True), slopes)
-        runtime.save_calibration("arm", [1]*7, [1]*7, [-80]*7, [80]*7, [2]*7, use_measured=True)
+
+        def position(positions):
+            wire.raw[:] = positions
+            self.assertTrue(wait_for(lambda: [s.position_deg for s in arm.serial.feedback.states] == list(positions)))
+
+        position([-6., 1., 0., 0., 0., 0., 0.])
+        with self.assertRaisesRegex(ValueError, "其他轴未回到"):
+            runtime.capture_calibration_direction("arm", 0, 3.)
+        for axis, slope in enumerate(slopes):
+            motor = np.zeros(7)
+            motor[axis] = 3.*slope
+            position(motor)
+            runtime.capture_calibration_direction("arm", axis, 3.)
+            if axis == 0:
+                draft = runtime.draft
+                with self.assertRaisesRegex(ValueError, "零位同侧"):
+                    runtime.capture_calibration_direction("arm", axis, -3.)
+                position([12., 0., 0., 0., 0., 0., 0.])
+                with self.assertRaisesRegex(ValueError, "倍率差异过大"):
+                    runtime.capture_calibration_direction("arm", axis, -3.)
+                self.assertIs(runtime.draft, draft)
+                wire.age = 600
+                self.assertTrue(wait_for(lambda: arm.serial.feedback.ages[0] == .6))
+                with self.assertRaisesRegex(ValueError, "足够新鲜"):
+                    runtime.capture_calibration_direction("arm", axis, -3.)
+                wire.age = 3
+                self.assertTrue(wait_for(lambda: arm.serial.feedback.ages[0] == .003))
+            motor[axis] = -4.*slope
+            position(motor)
+            runtime.capture_calibration_direction("arm", axis, -4.)
+        with self.assertRaisesRegex(ValueError, "保存前请将七轴恢复"):
+            runtime.save_calibration("arm", [-80]*7, [80]*7, [2]*7)
+        position([0.]*7)
+        runtime.save_calibration("arm", [-80]*7, [80]*7, [2]*7)
+        np.testing.assert_allclose(arm.calibration.multiplier, slopes)
         self.assertTrue(all(cmd == QUERY_TIMED or (cmd, payload) == (0x19, b"\x03")
                             for cmd, payload in wire.sent))
+        position(slopes*3.)
         runtime.tick()
         np.testing.assert_allclose(runtime.actual(arm)[0][:7], np.deg2rad(model_zero[:7]+3.))
         limited = arm.calibration.bounds(arm.axes[0])

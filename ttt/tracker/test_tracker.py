@@ -6,7 +6,7 @@ import mujoco as mj
 import numpy as np
 
 from .service import LocalizationService
-from .simulation import ARM_POSITIONS, Rig
+from .simulation import Rig
 from .triangulation import triangulate
 
 QUALITY = {"disparity_min_px": 2, "vertical_residual_max_px": 3,
@@ -95,21 +95,21 @@ class TrackerTests(unittest.TestCase):
     def test_dual_arm_and_packet(self):
         rig = Rig(640, 480)
         self.addCleanup(rig.close)
-        self.assertEqual(rig.model.nu, 14)
-        for side, expected in ARM_POSITIONS.items():
+        self.assertEqual(rig.model.nu, 16)
+        for side, offset in (("left", .16), ("right", -.16)):
             base = rig.data.body(f"{side}_base_link")
-            local = np.linalg.inv(rig.camera) @ np.r_[base.xpos, 1]
-            np.testing.assert_allclose(local[:3], expected, atol=1e-12)
+            np.testing.assert_allclose(base.xpos, [0, offset, .65], atol=1e-12)
             rotation = base.xmat.reshape(3, 3)
             outward = -1 if side == "left" else 1
             np.testing.assert_allclose(rig.camera[:3, :3].T @ rotation[:, 2],
                                        [outward, 0, 0], atol=1e-12)
             np.testing.assert_allclose(rotation, (rig.camera @ rig.arms[side])[:3, :3], atol=1e-12)
+            np.testing.assert_allclose(base.xpos, (rig.camera @ rig.arms[side])[:3, 3], atol=1e-12)
         rig.enable("left", True)
         rig.data.ctrl[:] += .1
         mj.mj_forward(rig.model, rig.data)
-        self.assertGreater(np.linalg.norm(rig.data.actuator_force[:7]), 0)
-        np.testing.assert_array_equal(rig.data.actuator_force[7:], 0)
+        self.assertGreater(np.linalg.norm(rig.data.actuator_force[rig.groups["left"]]), 0)
+        np.testing.assert_array_equal(rig.data.actuator_force[rig.groups["right"]], 0)
         config = {"tracking": {"selection_iou_min": .3}, "quality": dict(QUALITY, max_age_ms=10_000)}
         service = LocalizationService(rig, config)
         self.assertEqual(service.process()["state"], "WAIT_SELECTION")

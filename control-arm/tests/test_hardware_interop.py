@@ -366,10 +366,17 @@ class TestHardwareInterop(unittest.TestCase):
         self.assertEqual(arm.serial.feedback.states[0].position_deg, 12.)
         device = runtime.register_device("arm", "loopback")
         runtime.begin_calibration("arm")
-        runtime.adjust_preview("arm", [5., 0., 0., 0., 0., 0., 0.])
-        runtime.capture_mapping("arm")
-        calibration = runtime.save_calibration("arm", [-1, 1, 1, 1, 1, 1, 1], [2, 1, 1, 1, 1, 1, 1],
-                                               [-60]*7, [60]*7, [2]*7)
+        runtime.capture_calibration_zero("arm", [5., 0., 0., 0., 0., 0., 0.])
+        zero = tuple(board.position)
+        for slot, slope in enumerate((-2., 1., 1., 1., 1., 1., 1.)):
+            for joint_deg in (4., -3.):
+                board.position[slot] = zero[slot] + joint_deg * slope
+                self.assertTrue(wait_for(lambda: arm.serial.feedback.states[slot].position_deg == board.position[slot]))
+                runtime.capture_calibration_direction("arm", slot, joint_deg)
+            board.position[slot] = zero[slot]
+            self.assertTrue(wait_for(lambda: arm.serial.feedback.states[slot].position_deg == zero[slot]))
+        calibration = runtime.save_calibration("arm", [-60]*7, [60]*7, [2]*7)
+        self.assertTrue(all(cmd in (0x32, 0x19) for cmd, _ in board.sent))
         runtime.tick()
         runtime.enable("arm", True, 0)
         self.assertTrue(wait_for(lambda: arm.serial.feedback.states[0].state == 1))
@@ -469,6 +476,34 @@ class TestHardwareInterop(unittest.TestCase):
         runtime.switch("dual", "hardware")
         with self.assertRaisesRegex(ValueError, "内置 arm4"):
             runtime.import_board_calibration("left", 2.)
+
+    def test_manual_calibration_discards_draft_on_disconnect_and_requires_disabled_axes(self):
+        runtime = Runtime("dual", self.archive)
+        self.addCleanup(runtime.close)
+        runtime.switch("dual", "hardware")
+        arm = runtime.arms["left"]
+        board = self.ports["COM801"]
+        board.enabled[2] = 1
+        runtime.connect("left", "COM801")
+        self.assertTrue(wait_for(lambda: runtime._board(arm) == "0000002A"))
+        device = runtime.register_device("left", "left-calibration")
+        with self.assertRaisesRegex(ValueError, "静止并失能"):
+            runtime.begin_calibration("left")
+        board.enabled[2] = 0
+        self.assertTrue(wait_for(lambda: arm.serial.feedback.states[2].state == 0))
+        runtime.begin_calibration("left")
+        runtime.capture_calibration_zero("left", [0.]*8)
+        self.assertIsNotNone(runtime.snapshot().calibration_draft)
+        runtime.disconnect("left", wait=True)
+        self.assertIsNone(runtime.snapshot().calibration_draft)
+        self.assertTrue(board.closed)
+        self.ports["COM801"] = SimulatedPort(42)
+        runtime.connect("left", "COM801", device)
+        self.assertTrue(wait_for(lambda: runtime._board(arm) == "0000002A"))
+        runtime.begin_calibration("left")
+        with self.assertRaisesRegex(ValueError, "先记录"):
+            runtime.capture_calibration_direction("left", 0, 3.)
+        self.assertEqual(self.archive.list("calibrations"), [])
 
     def test_link_drops_wrong_identity_and_rejects_nonzero_board_ack(self):
         other = SerialArm("COM802", "0000002A")

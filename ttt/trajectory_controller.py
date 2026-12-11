@@ -9,6 +9,11 @@
   2. 粒子群全局寻优逆运动学算法 (Constrained PSO-IK Solver)
   3. 五次多项式平滑轨迹规划算法 (Quintic Polynomial Trajectory with C^2 Continuity)
   4. 一体化轨迹生成与约束校验管道 (Integrated Trajectory Generation Pipeline)
+
+目标 + 当前关节 -> 关节限位内 PSO -> MuJoCo 正运动学 -> 最优关节角
+              -> 可选五次插值 -> 固定点轨迹
+TrajectoryPlanResult 保存轨迹及收敛统计。TrajectoryController 提供求解与规划。
+PSOSolver7DOF 保留原求解接口。双臂实时参数集中在 dual_arm_control.py。
 """
 
 import time
@@ -43,15 +48,21 @@ class TrajectoryController:
     整合了关节物理限位约束、PSO 全局逆解寻优与五次多项式平滑插值。
     """
 
-    def __init__(self, model: mujoco.MjModel, ee_body_name: str = "joint7"):
+    def __init__(self, model: mujoco.MjModel, ee_body_name: str = "joint7", *,
+                 actuator_ids=None, ee_site_name=None):
         """
         :param model: MuJoCo MjModel 动力学模型实例
         :param ee_body_name: 机械臂末端执行器刚体名称 (默认 joint7)
         """
         self.model = model
         self.data = mujoco.MjData(model)
-        self.nu = arm_dofs(model)
-        self.ee_site_id = tcp_site(model) if ee_body_name == "joint7" else -1
+        joint_ids = (np.arange(arm_dofs(model)) if actuator_ids is None
+                     else model.actuator_trnid[actuator_ids, 0])
+        self.nu = len(joint_ids)
+        self.qpos_ids = model.jnt_qposadr[joint_ids]
+        self.dof_ids = model.jnt_dofadr[joint_ids]
+        self.ee_site_id = (model.site(ee_site_name).id if ee_site_name is not None
+                           else tcp_site(model) if ee_body_name == "joint7" else -1)
 
         # 1. 检索末端刚体编号
         try:
@@ -59,9 +70,14 @@ class TrajectoryController:
         except Exception:
             self.ee_body_id = model.nbody - 1
 
-        # 2. 读取各关节物理硬限位并建立弧度与角度约束基准
-        self.q_min_rad = np.array([model.joint(i).range[0] for i in range(self.nu)], dtype=np.float64)
-        self.q_max_rad = np.array([model.joint(i).range[1] for i in range(self.nu)], dtype=np.float64)
+        # model/data: 模型与独立的 FK 工作区。nu/qpos_ids/dof_ids: 臂轴数及地址。
+        # ee_body_id/ee_site_id: 末端刚体与站点。q_min/max/range_*: 关节限位与行程。
+        # v_max_rad: 粒子每代的搜索位移上限。
+        self.set_joint_limits(*model.jnt_range[joint_ids].T.copy())
+
+    def set_joint_limits(self, lower, upper):
+        """Use a caller-validated joint range for FK, IK and particle step bounds."""
+        self.q_min_rad, self.q_max_rad = lower, upper
         self.q_range_rad = self.q_max_rad - self.q_min_rad
 
         self.q_min_deg = np.rad2deg(self.q_min_rad)
@@ -94,7 +110,7 @@ class TrajectoryController:
         正运动学计算：输入关节角 q (rad)，输出末端执行器世界坐标 x_EE = (x, y, z)
         """
         q_clamped = self.clamp_joints_rad(q_rad)
-        self.data.qpos[:self.nu] = q_clamped
+        self.data.qpos[self.qpos_ids] = q_clamped
         mujoco.mj_kinematics(self.model, self.data)
         return np.copy(tcp_position(self.data, self.ee_body_id, self.ee_site_id))
 
@@ -113,6 +129,12 @@ class TrajectoryController:
         c1: float = 2.0,
         c2: float = 2.0,
         w_reg: float = 0.004,
+        *,
+        warm_start=None,
+        local_sigma=0.25,
+        global_fraction=0.5,
+        velocity_scale=1.0,
+        distance_cost=None,
     ) -> Tuple[np.ndarray, float, int, float, List[float]]:
         """
         粒子群逆运动学全流程约束寻优：
@@ -124,7 +146,7 @@ class TrajectoryController:
         t_start = time.perf_counter()
 
         particles = np.empty((n_particles, self.nu), dtype=np.float64)
-        half = n_particles // 2
+        half = int(n_particles * global_fraction)
 
         # 种群前半段：全局空间均匀散布 (保证全局探索能力)
         particles[:half] = np.random.uniform(self.q_min_rad, self.q_max_rad, size=(half, self.nu))
@@ -132,9 +154,12 @@ class TrajectoryController:
         # 种群后半段：当前位姿局部高斯扰动 (保证收敛速度与构型平滑连续)
         if q_current_rad is not None:
             q_anchor = self.clamp_joints_rad(q_current_rad)
-            noise = np.random.normal(0.0, 0.25, size=(n_particles - half, self.nu))
-            particles[half:] = self.clamp_joints_rad(q_anchor + noise)
+            center = q_anchor if warm_start is None else self.clamp_joints_rad(warm_start)
+            noise = np.random.normal(0.0, local_sigma, size=(n_particles - half, self.nu))
+            particles[half:] = self.clamp_joints_rad(center + noise)
             particles[0] = np.copy(q_anchor)
+            if warm_start is not None:
+                particles[min(1, n_particles - 1)] = center
         else:
             particles[half:] = np.random.uniform(self.q_min_rad, self.q_max_rad, size=(n_particles - half, self.nu))
 
@@ -151,15 +176,16 @@ class TrajectoryController:
 
         # 复合适应度评估函数
         def evaluate(q_vec: np.ndarray) -> Tuple[float, float]:
-            self.data.qpos[:self.nu] = q_vec
+            self.data.qpos[self.qpos_ids] = q_vec
             mujoco.mj_kinematics(self.model, self.data)
             ee_p = tcp_position(self.data, self.ee_body_id, self.ee_site_id)
             dist = float(np.linalg.norm(ee_p - target_pos))
+            cost = dist if distance_cost is None else distance_cost(dist)
             if q_current_rad is not None:
                 # 欧式空间几何残差 + 关节角变化范数正则项
                 reg = w_reg * float(np.linalg.norm(q_vec - q_current_rad))
-                return dist + reg, dist
-            return dist, dist
+                return cost + reg, dist
+            return cost, dist
 
         # 初始种群适应度评价
         for i in range(n_particles):
@@ -171,10 +197,13 @@ class TrajectoryController:
                 gbest_pos = np.copy(particles[i])
 
         history = [gbest_dist]
-        converged_iter = max_iter
+        converged_iter = 0
+        min_generations = 1 if warm_start is None else 2
 
         # 迭代寻优主循环
         for it in range(max_iter):
+            if gbest_dist <= tolerance and it >= min_generations:
+                break
             # 动态线性递减惯性权重
             w = w_start - (w_start - w_end) * (it / max_iter)
             r1 = np.random.rand(n_particles, self.nu)
@@ -189,7 +218,7 @@ class TrajectoryController:
             velocities = np.clip(velocities, -self.v_max_rad, self.v_max_rad)
 
             # 位置更新与关节物理硬限位截断约束
-            particles = self.clamp_joints_rad(particles + velocities)
+            particles = self.clamp_joints_rad(particles + velocity_scale * velocities)
 
             # 评估新种群
             for i in range(n_particles):
@@ -204,10 +233,7 @@ class TrajectoryController:
 
             history.append(gbest_dist)
 
-            # 提前收敛判据
-            if gbest_dist <= tolerance:
-                converged_iter = it + 1
-                break
+            converged_iter = it + 1
 
         elapsed_ms = (time.perf_counter() - t_start) * 1000.0
         gbest_pos = self.clamp_joints_rad(gbest_pos)

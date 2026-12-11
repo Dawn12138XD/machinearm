@@ -1,0 +1,18 @@
+{
+  "left": {
+    "port": null,
+    "zero_deg": [0, 0, 0, 0, 0, 0, 0],
+    "direction": [1, 1, 1, 1, 1, 1, 1],
+    "ratio": [1, 1, 1, 1, 1, 1, 1],
+    "min_deg": null,
+    "max_deg": null
+  },
+  "right": {
+    "port": null,
+    "zero_deg": [0, 0, 0, 0, 0, 0, 0],
+    "direction": [1, 1, 1, 1, 1, 1, 1],
+    "ratio": [1, 1, 1, 1, 1, 1, 1],
+    "min_deg": null,
+    "max_deg": null
+  }
+}

@@ -275,6 +275,66 @@ class TestOperatorFlows(unittest.TestCase):
         self.wait_until(lambda: "部分同步 5/7 轴（J2、J7" in window.pose_status.text(), window.pose_status.text)
         self.assertTrue(all(cmd in (0x30, 0x32, 0x19) for cmd, _ in board.sent))
 
+    def test_manual_calibration_locks_zero_and_samples_each_direction_from_the_page(self):
+        archive = Archive(Path(self.enterContext(TemporaryDirectory())))
+        board = SimulatedPort(42)
+        self.enterContext(patch("serial.Serial", return_value=board))
+        window = Window("arm4", mode="hardware", page="硬件", archive=archive, restore_workspace=False)
+        self.addCleanup(window.close)
+        window.show()
+        hardware = window.pages["硬件"]
+        hardware.port.setEditText("COM801")
+        hardware.connect()
+        self.wait_until(lambda: window.worker.view.arms["arm"].identity == "0000002A", hardware.state.text)
+        window.group_call("register_device", "manual-h7")
+        self.wait_until(lambda: window.worker.view.arms["arm"].device is not None, hardware.state.text)
+        window.navlist.setCurrentRow(PAGES.index("标定"))
+        page = window.pages["标定"]
+
+        def click(text):
+            control = next(b for b in page.findChildren(W.QPushButton) if b.text() == text)
+            self.assertTrue(control.isEnabled(), text)
+            page.ensureWidgetVisible(control)
+            T.QTest.mouseClick(control, C.Qt.MouseButton.LeftButton)
+
+        click("进入手动标定预览")
+        self.wait_until(page.record_zero.isEnabled, window.notice_label.text)
+        self.assertFalse(page.direction_box.isEnabled())
+        page.preview[0][0].setValue(5.)
+        click("确认并记录标定零位")
+        self.wait_until(page.direction_box.isEnabled, page.mapping.text)
+        self.assertFalse(page.preview_box.isEnabled())
+        self.assertFalse(page.save_button.isEnabled())
+        self.assertIn("已记录标定零位", page.mapping.text())
+        self.assertAlmostEqual(window.worker.view.calibration_draft.q0[0], np.deg2rad(5.))
+        page.sample_angle.setValue(3.)
+        click("预览正向")
+        self.wait_until(lambda: page.preview[0][0].value() == 8., window.notice_label.text)
+        click("预览负向")
+        self.wait_until(lambda: page.preview[0][0].value() == 2., window.notice_label.text)
+
+        for slot in range(7):
+            page.sample_axis.setCurrentIndex(slot)
+            self.assertEqual(page.table.currentRow(), slot)
+            for sign, name, column in ((1, "采集正向", 2), (-1, "采集负向", 3)):
+                change = (3. if slot else -6.) * sign
+                board.position[slot] = change
+                self.wait_until(lambda: page.table.item(slot, 1).text() == f"{change:.2f}", page.mapping.text)
+                click(name)
+                self.wait_until(lambda: page.table.item(slot, column).text() == f"{change:+.3f}", page.mapping.text)
+            board.position[slot] = 0.
+            self.wait_until(lambda: page.table.item(slot, 1).text() == "0.00", page.mapping.text)
+            for value, edit in zip(("-60", "60"), page.edits[slot]):
+                edit.setText(value)
+        self.assertEqual(page.table.item(0, 4).text(), "-1 × 2")
+        self.assertIn("七轴方向已核验", page.mapping.text())
+        page.margin.setText("2")
+        click("保存完整标定")
+        self.wait_until(lambda: "已保存标定" in window.notice_label.text(), window.notice_label.text)
+        self.assertIsNone(window.worker.view.calibration_draft)
+        self.assertEqual(window.worker.view.arms["arm"].calibration.direction, (-1, 1, 1, 1, 1, 1, 1))
+        self.assertTrue(all(cmd in (0x32, 0x19) for cmd, _ in board.sent))
+
     def test_single_arm_hardware_pso_uses_dragged_manual_target(self):
         archive = Archive(Path(self.enterContext(TemporaryDirectory())))
         scene = Scene("arm4", archive)

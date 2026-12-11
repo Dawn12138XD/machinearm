@@ -2,15 +2,20 @@
 
 Runtime owns one MjData and task state. Arm owns reference, calibration and lease.
 Worker owns control timing and the latest-only input mailbox.
+DirectionSample and CalibrationDraft hold read-only calibration snapshots.
 spatial.py solves and rechecks TCP goals; trajectory.py splices the running q/v/a.
+pages.py zero and signed joint offsets + hardware.py motor feedback
+    -> CalibrationDraft -> direction, ratio and limits -> records.py archive.
 pages.py motor-h7 operations -> hardware.py Flash transaction -> H7 readback
     -> motor-to-model angles + model.py H7 mount -> FK and viewport.py.
 records.py motion calibration -> active limits and protected H7 commands.
 SI defaults: DT=.02, SIM_V=1.2, REAL_V=.35, SIM_A=3, REAL_A=.75, JERK=12.
+Calibration: joint excursion >= 2 deg, motor excursion >= 0.2 deg,
+zero tolerance 0.5 motor deg, maximum relative slope difference 0.20.
 """
 from collections import OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Lock, Thread
@@ -37,11 +42,39 @@ from .trajectory import Reference, plan
 
 DT = PERIOD
 SIM_V, SIM_A = 1.2, 3.
+SIM_PSO_V, SIM_PSO_A, SIM_PSO_JERK = 1.5, 4., 24.  # simulation only, SI
 REAL_V, REAL_A = .35, .75
 JERK = 12.
 FOLLOW_ERROR = .20
 SETTLE_TIME, SETTLE_V = .25, .07
 STATIONARY_START = .08
+CAL_MIN_JOINT_DELTA_DEG = 2.
+CAL_MIN_MOTOR_DELTA_DEG = .2
+CAL_ZERO_TOLERANCE_DEG = .5
+CAL_RATIO_REL_TOLERANCE = .20
+
+
+@dataclass(frozen=True)
+class DirectionSample:
+    joint_deg: float  # Signed joint displacement from the reference pose.
+    motor_deg: float  # Signed motor feedback displacement from the same pose.
+
+    @property
+    def slope(self):
+        return self.motor_deg / self.joint_deg
+
+
+@dataclass(frozen=True)
+class CalibrationDraft:
+    q0: tuple[float, ...]  # Preview axes, in model radians.
+    m0: tuple[float, ...]  # Seven board channels, in motor degrees.
+    zero_epoch: str | None
+    samples: tuple[tuple[DirectionSample | None, DirectionSample | None], ...] = ((None, None),)*7
+
+    def slope(self, slot):
+        positive, negative = self.samples[slot]
+        if positive is not None and negative is not None:
+            return (positive.motor_deg-negative.motor_deg)/(positive.joint_deg-negative.joint_deg)
 
 
 @dataclass
@@ -137,6 +170,7 @@ class View:
     mocap: np.ndarray
     frames: object
     preview_group: str | None
+    calibration_draft: CalibrationDraft | None
     status: str
 
 
@@ -362,6 +396,8 @@ class Runtime:
             raise ValueError("当前场景没有已确认的 H7 映射")
         if any(s.identity == board for s in self.arms.values() if s is not arm):
             raise ValueError("两只臂不能绑定同一板卡身份")
+        if self.preview_group == group:
+            self.finish_calibration()
         self.stop(group)
         fields = {"identity": board, "group": group, "port_hint": arm.serial.port,
                   "protocol": "h7-timed-2", "model_ref": self.scene.model_ref,
@@ -377,6 +413,8 @@ class Runtime:
 
     def disconnect(self, group, *, wait=False):
         arm = self.arms[group]
+        if self.preview_group == group:
+            self.finish_calibration()
         self.stop(group)
         if arm.serial:
             arm.serial.close(wait=wait)
@@ -466,10 +504,13 @@ class Runtime:
     def begin_calibration(self, group):
         if self.mode != "hardware":
             raise ValueError("标定需要实机模式")
-        if self.arms[group].flash_job:
+        arm = self.arms[group]
+        if arm.flash_job:
             raise ValueError("请等待板卡 Flash 操作完成")
+        if not arm.device or [j.motor for j in arm.axes if j.motor is not None] != list(range(7)):
+            raise ValueError("请先在硬件页登记当前臂的 H7 板卡")
         self.stop_all()
-        self._calibration_feedback(self.arms[group])
+        self._calibration_feedback(arm)
         self.preview = mj.MjData(self.scene.model)
         self.preview.qpos[:] = self.data.qpos
         self.preview_group, self.draft = group, None
@@ -478,6 +519,8 @@ class Runtime:
     def adjust_preview(self, group, values):
         if self.preview is None or group != self.preview_group:
             raise ValueError("尚未开始该臂的标定预览")
+        if self.draft is not None:
+            raise ValueError("标定零位已记录，如需修改请退出后重新进入预览")
         values = np.deg2rad(values)
         axes = self.arms[group].axes
         if len(values) != len(axes) or not np.isfinite(values).all():
@@ -488,57 +531,92 @@ class Runtime:
             self.preview.qpos[j.qpos] = q
         mj.mj_kinematics(self.scene.model, self.preview)
 
-    def capture_mapping(self, group, second=False):
+    def capture_calibration_zero(self, group, values):
         if self.preview is None or group != self.preview_group:
             raise ValueError("尚未开始标定预览")
         arm = self.arms[group]
         frame = self._calibration_feedback(arm)
-        q = np.array([self.preview.qpos[j.qpos] for j in arm.axes if j.motor is not None])
-        m = np.array([v.position_deg for v in frame.states])
-        if len(q) != 7:
-            raise ValueError("需要 H7 七轴映射")
-        if not second:
-            self.draft = (q, m, np.full(7, np.nan))
-            return tuple(m)
-        if self.draft is None:
-            raise ValueError("请先采集参考姿态")
-        q0, m0, slopes = self.draft
-        dq = np.rad2deg(q-q0)
-        mask = (abs(dq) >= 2.) & (abs(m-m0) >= .2)
-        if not mask.any():
-            raise ValueError("至少一轴模型角差 2° 且电机角差 0.2°")
-        slopes[mask] = (m-m0)[mask]/dq[mask]
-        return tuple(slopes)
+        self.adjust_preview(group, values)
+        self.draft = CalibrationDraft(tuple(self.preview.qpos[j.qpos] for j in arm.axes),
+                                     tuple(s.position_deg for s in frame.states), self._zero_epoch(arm))
 
-    def save_calibration(self, group, direction, ratio, motor_min, motor_max, margin_deg,
-                         *, fast=False, use_measured=False):
+    def _calibration_direction_pose(self, group, slot, joint_deg):
+        if group != self.preview_group or self.draft is None:
+            raise ValueError("请先记录当前臂的标定零位")
+        if not 0 <= slot < 7:
+            raise ValueError("请选择 J1–J7 中的一个实体轴")
+        if not np.isfinite(joint_deg) or abs(joint_deg) < CAL_MIN_JOINT_DELTA_DEG:
+            raise ValueError(f"请填写距零位的实测关节转角（至少 {CAL_MIN_JOINT_DELTA_DEG:g}°）")
+        axes = self.arms[group].axes
+        index = next(i for i, joint in enumerate(axes) if joint.motor == slot)
+        joint = axes[index]
+        q = np.array(self.draft.q0)
+        q[index] += np.deg2rad(joint_deg)
+        if not joint.lower <= q[index] <= joint.upper:
+            raise ValueError(f"{joint.key} 该方向的角度越过模型限位，请减小转角")
+        return q
+
+    def preview_calibration_direction(self, group, slot, joint_deg):
+        q = self._calibration_direction_pose(group, slot, joint_deg)
+        self.preview.qpos[[j.qpos for j in self.arms[group].axes]] = q
+        mj.mj_kinematics(self.scene.model, self.preview)
+
+    def capture_calibration_direction(self, group, slot, joint_deg):
+        self._calibration_direction_pose(group, slot, joint_deg)
+        draft, arm = self.draft, self.arms[group]
+        if draft.zero_epoch != self._zero_epoch(arm):
+            raise ValueError("电机存零基准已改变，请退出后重新记录标定零位")
+        frame = self._calibration_feedback(arm)
+        delta = np.array([s.position_deg for s in frame.states]) - draft.m0
+        if np.any(np.abs(np.delete(delta, slot)) > CAL_ZERO_TOLERANCE_DEG):
+            raise ValueError("其他轴未回到标定零位，请保持其余轴在零位后重试")
+        if abs(delta[slot]) < CAL_MIN_MOTOR_DELTA_DEG:
+            raise ValueError(f"J{slot+1} 电机角变化不足 {CAL_MIN_MOTOR_DELTA_DEG:g}°，请移动后重试")
+        sample = DirectionSample(float(joint_deg), float(delta[slot]))
+        side = int(joint_deg < 0)
+        pair = list(draft.samples[slot])
+        other = pair[1-side]
+        if other is not None:
+            if np.sign(sample.motor_deg) == np.sign(other.motor_deg):
+                raise ValueError(f"J{slot+1} 两次电机角在零位同侧，请核对正负方向后重采")
+            if abs(sample.slope-other.slope) > CAL_RATIO_REL_TOLERANCE * max(abs(sample.slope), abs(other.slope)):
+                raise ValueError(f"J{slot+1} 正负向倍率差异过大，请核对实测转角后重采")
+        pair[side] = sample
+        samples = list(draft.samples)
+        samples[slot] = tuple(pair)
+        self.draft = replace(draft, samples=tuple(samples))
+
+    def save_calibration(self, group, motor_min=(), motor_max=(), margin_deg=(), *, fast=False):
         arm = self.arms[group]
         if self.preview is None or group != self.preview_group or not arm.device:
             raise ValueError("先绑定设备并进入标定预览")
         frame = self._calibration_feedback(arm)
         live = np.array([s.position_deg for s in frame.states])
+        epoch = self._zero_epoch(arm)
         if fast:
             old = arm.calibration
-            if old is None:
+            if old is None or old.zero_epoch != epoch:
                 raise ValueError("快速标定需加载已验证旧档案")
             q0, m0 = old.q0, live
             direction, ratio, motor_min, motor_max = old.direction, old.ratio, old.motor_min, old.motor_max
             margin_deg = np.rad2deg(old.margin)
         else:
-            if self.draft is None:
-                raise ValueError("请先确认参考姿态映射")
-            q0, m0, slopes = self.draft
-            if use_measured:
-                if not np.isfinite(slopes).all():
-                    raise ValueError("尚有轴未完成两点方向倍率核验")
-                direction, ratio = np.sign(slopes), abs(slopes)
-            elif not np.allclose(live, m0, atol=.5, rtol=0):
-                raise ValueError("请回到参考姿态或采用两点验证")
+            draft = self.draft
+            if draft is None or draft.zero_epoch != epoch:
+                raise ValueError("请先记录当前电机基准下的标定零位")
+            slopes = [draft.slope(slot) for slot in range(7)]
+            if None in slopes:
+                raise ValueError("请完成七轴的正向和负向采集")
+            q0 = [draft.q0[i] for i, j in enumerate(arm.axes) if j.motor is not None]
+            m0 = draft.m0
+            if not np.allclose(live, m0, atol=CAL_ZERO_TOLERANCE_DEG, rtol=0):
+                raise ValueError("保存前请将七轴恢复到标定零位并保持静止")
+            direction, ratio = np.sign(slopes), np.abs(slopes)
         fields = dict(device=arm.device, model_ref=self.scene.model_ref, group=group,
                       joint_sig=self.scene.registry.signature(group), q0=tuple(q0), m0=tuple(m0),
                       direction=tuple(direction), ratio=tuple(ratio), motor_min=tuple(motor_min),
                       motor_max=tuple(motor_max), margin=tuple(np.deg2rad(margin_deg)),
-                      zero_epoch=self._zero_epoch(arm))
+                      zero_epoch=epoch)
         candidate = Calibration("", **fields)
         self._check_board_mapping(group, arm, candidate)
         board = self._board_report(arm)
@@ -556,12 +634,15 @@ class Runtime:
         return ref
 
     def capture_limit(self, group, slot, ui_column=None):
-        if self.preview is None or self.preview_group != group:
-            raise ValueError("请进入标定预览")
-        return ui_column, self._calibration_feedback(self.arms[group], (slot,)).states[slot].position_deg
+        if group != self.preview_group or self.draft is None:
+            raise ValueError("请先记录当前臂的标定零位")
+        if not 0 <= slot < 7:
+            raise ValueError("请选择 J1–J7 中的一个实体轴")
+        return ui_column, self._calibration_feedback(self.arms[group]).states[slot].position_deg
 
     def finish_calibration(self):
-        self.stop_all()
+        if self.preview is not None:
+            self.stop_all()
         self.preview = self.preview_group = self.draft = None
 
     def refresh_board_calibration(self, group):
@@ -734,7 +815,10 @@ class Runtime:
             start.v[indices] = v[indices]
         rest = sorted(set(range(len(q)))-set(indices))
         lower[rest] = upper[rest] = goal[rest] = start.q[rest]
-        curve = plan(start, goal, lower, upper, speed, acc, JERK,
+        jerk = JERK
+        if self.mode == "simulation" and source == "PSO":
+            speed[indices], acc[indices], jerk = SIM_PSO_V, SIM_PSO_A, SIM_PSO_JERK
+        curve = plan(start, goal, lower, upper, speed, acc, jerk,
                      collision=lambda sample: self._collides([(arm, sample)]))
         arm.owner, arm.active_goal, arm.moving = source, goal, tuple(indices)
         arm.curve, arm.elapsed, arm.reference = curve, 0., start
@@ -1295,7 +1379,7 @@ class Runtime:
             self.frame_history.append(frames)
         model_data = self.preview if self.preview is not None else self.data
         return View(self.session, self.scene, self.mode, arms, immutable(model_data.qpos),
-                    immutable(self.data.mocap_pos), frames, self.preview_group, self.status)
+                    immutable(self.data.mocap_pos), frames, self.preview_group, self.draft, self.status)
 
     def frames_at(self, session, timestamp, _request_id=None):
         return self.frame_history.at(session, timestamp)
@@ -1418,6 +1502,7 @@ class Worker:
             stamp = (self.view.session, self.fence)
             task = (stamp, method, args, kwargs)
             if method in ("stop", "stop_all", "switch", "disconnect", "begin_calibration",
+                          "finish_calibration", "capture_calibration_zero",
                           "set_source", "set_tcp", "choose_algorithm", "load_calibration",
                           "save_calibration", "import_board_calibration", "hardware_zero",
                           "refresh_board_calibration", "use_board_pose", "capture_board_hanging", "flip_board_polarity",

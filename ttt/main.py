@@ -1,36 +1,78 @@
 ﻿#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-MuJoCo 7-DOF 机械臂控制与仿真主工程入口 (Main Orchestrator Entrypoint)
-==================================================================
-运行环境：Anaconda t88 (MuJoCo 3.4.0)
-系统架构重构说明：
-  1. 轨迹控制与规划模块：[trajectory_controller.py]
-     - 包含 PSO 全局逆解寻优、关节物理限位与速度全约束、五次多项式平滑轨迹规划。
-  2. 刚体动力学与 PD 伺服自动执行模块：[dynamics_simulator.py]
-     - 包含 MuJoCo 刚体动力学建模 (Implicitfast 积分器 500 Hz)、阶梯 PD 闭环控制律、
-       收到关节角度改变指令后自动执行机制与 3D 视窗鼠标扰动交互。
-  3. 独立人机交互面板程序：[interaction_panel.py]
-     - 包含 2D 独立悬浮 Tkinter 控制界面、7 自由度微调、姿态预设与末端测距卡片。
-"""
+"""Startup options -> T-shaped dual-arm PSO or an explicit single-arm variant."""
 
+import argparse
 import os
+from pathlib import Path
 import sys
-import tkinter as tk
 
-# 引入重构后的三大核心独立模块
-CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
-if CURRENT_DIR not in sys.path:
-    sys.path.insert(0, CURRENT_DIR)
+if __package__:
+    from .arm4_models import VARIANTS
+else:
+    from arm4_models import VARIANTS
 
-from trajectory_controller import TrajectoryController
-from dynamics_simulator import DynamicsSimulator
-from interaction_panel import InteractionPanel
+DEFAULT_HARDWARE_CONFIG = Path(__file__).resolve().with_name("arm4_calibration.json")
 
 
-def main():
-    # 1. 确定加载模型代号 (默认 arm4)
-    target_model = sys.argv[1] if len(sys.argv) > 1 else "arm4"
+def hardware_config_path():
+    configured = os.environ.get("ARM_HARDWARE_CONFIG", "").strip().strip('"')
+    if configured:
+        return Path(configured)
+    path = DEFAULT_HARDWARE_CONFIG
+    if not path.exists():
+        template = path.with_name("arm4_calibration.example.json").read_text(encoding="utf-8")
+        try:
+            with path.open("x", encoding="utf-8") as output:
+                output.write(template)
+        except FileExistsError:
+            pass
+    return path
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="arm4 T 型双臂实时 PSO 控制")
+    parser.add_argument("single_arm_variant", nargs="?", choices=VARIANTS,
+                        help="explicitly open the legacy single-arm panel")
+    hardware = parser.add_mutually_exclusive_group()
+    hardware.add_argument("--hardware-config", help="JSON with per-arm USART and calibration")
+    hardware.add_argument("--hardware", action="store_true",
+                          help="load arm4_calibration.json or ARM_HARDWARE_CONFIG")
+    args = parser.parse_args(argv)
+    if args.single_arm_variant:
+        if args.hardware_config or args.hardware:
+            parser.error("USART control is available in dual-arm PSO mode")
+        return run_single_arm(args.single_arm_variant)
+    if __package__:
+        from .dual_arm_app import run_panel
+        from .dual_arm_hardware import MotorCalibration
+    else:
+        from dual_arm_app import run_panel
+        from dual_arm_hardware import MotorCalibration
+    path = args.hardware_config
+    try:
+        if args.hardware:
+            path = hardware_config_path()
+        calibrations = MotorCalibration.load(path) if path is not None else {}
+    except (ValueError, OSError) as exc:
+        if args.hardware and (path is None or path == DEFAULT_HARDWARE_CONFIG):
+            parser.error(f"{DEFAULT_HARDWARE_CONFIG}\n请检查该文件中的关节标定数据。\n{exc}")
+        parser.error(f"{path}: {exc}")
+    run_panel(calibrations, path)
+    return 0
+
+
+def run_single_arm(target_model):
+    import tkinter as tk
+
+    if __package__:
+        from .trajectory_controller import TrajectoryController
+        from .dynamics_simulator import DynamicsSimulator
+        from .interaction_panel import InteractionPanel
+    else:
+        from trajectory_controller import TrajectoryController
+        from dynamics_simulator import DynamicsSimulator
+        from interaction_panel import InteractionPanel
 
     print("=" * 70)
     print(f"      MuJoCo 机械臂控制与仿真系统总成启动 (主模型: {target_model})      ")
@@ -74,4 +116,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

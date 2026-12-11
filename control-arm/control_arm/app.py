@@ -237,7 +237,11 @@ class Window(W.QMainWindow):
             self.clear_model_preview()
 
     def select_arm(self):
-        self.group = item_value(self.arm, self.group)
+        group = item_value(self.arm, self.group)
+        if group != self.group and (self.worker.view.preview_group is not None
+                                    or PAGES[self.stack.currentIndex()] == "标定"):
+            self.call("finish_calibration")
+        self.group = group
         self.viewport.group = self.group
         self.bound = None
 
@@ -293,11 +297,9 @@ class Window(W.QMainWindow):
 
     def _result(self, result):
         name, args, value = result
-        if name == "capture_mapping":
-            self.pages["标定"].mapping_result(args[1], value)
-        elif name == "capture_limit":
+        if name == "capture_limit":
             column, measured = value
-            if column is not None:
+            if column is not None and args[0] == self.group:
                 self.pages["标定"].edits[args[1]][column].setText(f"{measured:.5f}")
         elif (name == "preview_model" and PAGES[self.stack.currentIndex()] == "模型"
               and args[1] == self.pages["模型"].tcp_request):
@@ -335,9 +337,13 @@ class Window(W.QMainWindow):
             select_value(model.models, ("scene:" if name == "save_scene" else "model:")+value)
             self.notice(f"已保存版本 {value}，可预览或加载")
         elif name in ("save_pose", "export", "save_calibration"):
-            self.notice(f"已保存 {value}")
             if name == "save_calibration":
-                self.pages["硬件"].archives()
+                hardware = self.pages["硬件"]
+                hardware.archives()
+                select_value(hardware.calib, value)
+                self.notice(f"已保存标定 {value}")
+            else:
+                self.notice(f"已保存 {value}")
         elif name == "import_board_calibration":
             hardware = self.pages["硬件"]
             hardware.archives()

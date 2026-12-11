@@ -649,8 +649,9 @@ class Scene:
         roots = m.body_weldid[m.geom_bodyid[pairs]]
         self.collision_pairs = pairs[roots[:, 0] != roots[:, 1]]
 
-    def _first_collision(self, data, threshold):
-        m, pairs = self.model, self.collision_pairs
+    def _first_collision(self, data, threshold, pairs=None):
+        m = self.model
+        pairs = self.collision_pairs if pairs is None else pairs
         if not len(pairs):
             return None
         a, b = pairs.T
@@ -665,5 +666,6 @@ class Scene:
                 return int(i), int(j), distance
         return None
 
-    def collision(self, data):
-        return self._first_collision(data, GEOMETRY_MARGIN) is not None
+    def collision(self, data, *, pairs=None):
+        """Check geometry against the default or explicitly supplied collision pairs."""
+        return self._first_collision(data, GEOMETRY_MARGIN, pairs) is not None

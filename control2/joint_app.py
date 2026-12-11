@@ -10,11 +10,14 @@ from PySide6 import QtCore as C, QtWidgets as W
 
 from control_arm.model import GROUP_LABELS
 from control_arm.records import Archive
+from control_arm.spatial import Target
 
 from .calibration_app import STYLE
 from .h7_link import H7Link, ports
 from .joint_control import ArmControl
-from .scene_view import CalibrationViewport, DEFAULT_SCENE, highlight, load_scene, preview, scene_choices
+from .simulation import Simulation
+from .spatial_app import PointViewport, SpatialPage
+from .scene_view import DEFAULT_SCENE, highlight, load_scene, preview, scene_choices
 
 TITLE = "机械臂关节角度控制"
 UI_MS = 50
@@ -47,12 +50,14 @@ def select(combo, value):
 
 
 class JointWindow(W.QMainWindow):
-    def __init__(self, archive, name):
+    def __init__(self, archive, name, *, spatial=False):
         super().__init__()
         self.archive, self.group = archive, None
         self.links, self.rows = {}, {}
+        self.simulated = spatial
+        self.unconfirmed_ports = set()
         self.render_key = None
-        self.setWindowTitle(TITLE)
+        self.setWindowTitle("机械臂 PSO 空间点位控制" if spatial else TITLE)
         self.resize(1440, 900)
         self.setMinimumSize(1060, 660)
         self.setStyleSheet(STYLE)
@@ -62,11 +67,17 @@ class JointWindow(W.QMainWindow):
 
         banner = W.QFrame(objectName="hero")
         heading = W.QVBoxLayout(banner)
-        heading.addWidget(W.QLabel(TITLE, objectName="title"))
+        heading.addWidget(W.QLabel(self.windowTitle(), objectName="title"))
         heading.addWidget(W.QLabel("模型角度 °　·　手动目标与真实反馈对照"))
         content.addWidget(banner)
 
         bar = W.QHBoxLayout()
+        self.mode_choice = W.QComboBox()
+        self.mode_choice.addItem("纯软件仿真", True)
+        self.mode_choice.addItem("实机控制", False)
+        select(self.mode_choice, self.simulated)
+        bar.addWidget(W.QLabel("模式"))
+        bar.addWidget(self.mode_choice)
         self.scene_choice, self.arm_choice, self.port_choice = (W.QComboBox() for _ in range(3))
         for caption, choice in (("场景", self.scene_choice), ("控制对象", self.arm_choice),
                                 ("硬件串口", self.port_choice)):
@@ -74,7 +85,7 @@ class JointWindow(W.QMainWindow):
             choice.setMinimumContentsLength(13)
             bar.addWidget(W.QLabel(caption))
             bar.addWidget(choice, 1)
-        self.button(bar, "刷新串口", self.refresh_ports)
+        self.refresh_button = self.button(bar, "刷新串口", self.refresh_ports)
         self.connect_button = self.button(bar, "连接", self.toggle_link)
         self.enable_button = self.button(bar, "使能", lambda: self.request("enable"), primary=True)
         self.resume_button = self.button(bar, "恢复目标控制", lambda: self.request("resume"))
@@ -95,7 +106,7 @@ class JointWindow(W.QMainWindow):
         view_bar.addWidget(self.view_state, 1)
         self.button(view_bar, "重置视角", lambda: self.viewport.home())
         view_box.addLayout(view_bar)
-        self.viewport = CalibrationViewport(self.view)
+        self.viewport = PointViewport(self.view)
         self.viewport.axes = False
         view_box.addWidget(self.viewport, 1)
         view_box.addWidget(W.QLabel("左键旋转 · 右键平移 · 滚轮缩放 · 蓝色连杆为所选臂", objectName="hint"))
@@ -110,10 +121,17 @@ class JointWindow(W.QMainWindow):
                         wordWrap=True, objectName="hint")
         editor.addWidget(hint)
         self.send_button = self.button(editor, "发送暂存目标", self.send_drafts)
+        self.home_button = self.button(editor, "下垂归位", self.return_home)
         self.scroll = W.QScrollArea(widgetResizable=True)
         self.scroll.setMinimumWidth(475)
         editor.addWidget(self.scroll, 1)
-        split.addWidget(pane)
+        self.tabs = W.QTabWidget()
+        self.tabs.addTab(pane, "关节角度")
+        self.spatial = SpatialPage(self)
+        self.tabs.addTab(self.spatial, "PSO 空间点位")
+        self.tabs.setCurrentIndex(int(spatial))
+        split.addWidget(self.tabs)
+        view_box.addWidget(W.QLabel("目标球  Ctrl + 左键移动 XY · Shift + 左键移动 Z", objectName="hint"))
         split.setStretchFactor(0, 6)
         split.setStretchFactor(1, 5)
         self.notice = W.QLabel(wordWrap=True, objectName="notice")
@@ -127,7 +145,9 @@ class JointWindow(W.QMainWindow):
         select(self.scene_choice, name)
         self.available_ports = []
         self.set_scene(name)
-        self.refresh_ports()
+        if not self.simulated:
+            self.refresh_ports()
+        self.mode_choice.currentIndexChanged.connect(self.change_mode)
         self.scene_choice.currentIndexChanged.connect(self.change_scene)
         self.arm_choice.currentIndexChanged.connect(self.change_arm)
         self.port_choice.currentIndexChanged.connect(self.change_port)
@@ -143,7 +163,10 @@ class JointWindow(W.QMainWindow):
         return button
 
     def set_scene(self, name):
-        self.scene, self.file = load_scene(name, self.archive)
+        scene, calibration = load_scene(name, self.archive)
+        simulation = Simulation(scene, calibration) if self.simulated else None
+        self.scene, self.file = scene, calibration
+        self.spatial.simulation, self.spatial.sim_error = simulation, None
         self.links = {group: Connection(ArmControl(group, self.file)) for group in self.scene.groups}
         with C.QSignalBlocker(self.arm_choice):
             self.arm_choice.clear()
@@ -151,8 +174,45 @@ class JointWindow(W.QMainWindow):
                 self.arm_choice.addItem(GROUP_LABELS.get(group, group), group)
         self.arm_choice.setEnabled(len(self.links) > 1)
         self.change_arm()
-        self.notice.setText("请连接已完成姿态映射的板卡；未标定上位机限幅时按板端 Flash 与模型行程交集限位。实机操作前确保实体有可靠支撑。")
+        self.notice.setText("仿真模式 · MuJoCo 物理反馈" if self.simulated else "请连接已完成姿态映射的板卡；未标定上位机限幅时按板端 Flash 与模型行程交集限位。实机操作前确保实体有可靠支撑。")
         self.render_key = None
+
+    def change_mode(self):
+        """Replace the state source only after hardware shutdown is confirmed."""
+        simulated = self.mode_choice.currentData()
+        if simulated == self.simulated:
+            return
+        self.spatial.stop("切换模式 · 已取消点位任务")
+        try:
+            if simulated:
+                pending = self.unconfirmed_ports.copy()
+                for entry in self.links.values():
+                    if entry.link:
+                        if entry.control.safe_to_release:
+                            if entry.control.disable_verified:
+                                pending.discard(entry.port.name)
+                        else:
+                            pending.add(entry.port.name)
+                if pending:
+                    raise ValueError("请先保持后失能并确认反馈，再切换仿真 · " + ", ".join(sorted(pending)))
+                for entry in self.links.values():
+                    if entry.link:
+                        entry.link.close()
+                        entry.link = None
+                self.unconfirmed_ports.clear()
+            self.simulated = simulated
+            try:
+                self.set_scene(self.scene.name)
+            except (ValueError, RuntimeError, OSError, TypeError, KeyError):
+                self.simulated = not simulated
+                raise
+            if simulated:
+                self.tabs.setCurrentWidget(self.spatial)
+            else:
+                self.refresh_ports()
+        except (ValueError, RuntimeError, OSError, TypeError, KeyError) as exc:
+            select(self.mode_choice, self.simulated)
+            self.notice.setText(str(exc))
 
     def change_scene(self):
         try:
@@ -170,8 +230,10 @@ class JointWindow(W.QMainWindow):
         self.viewport.highlight_bodies = highlight(self.scene, self.group)
         self.fill_ports()
         self.build_rows()
+        self.spatial.reset()
         self.render_key = None
         self.refresh_status()
+        self.tabs.setTabEnabled(0, not self.simulated)
 
     def build_rows(self):
         container = W.QWidget()
@@ -208,6 +270,8 @@ class JointWindow(W.QMainWindow):
         self.scroll.setWidget(container)
 
     def refresh_ports(self):
+        if self.simulated:
+            return
         try:
             self.available_ports = ports()
             self.fill_ports()
@@ -231,10 +295,17 @@ class JointWindow(W.QMainWindow):
             entry.port = self.port_choice.currentData()
 
     def toggle_link(self):
+        if self.simulated:
+            return
+        self.spatial.stop("连接变化 · 已中止点位执行")
         entry = self.links[self.group]
         release_status = None
         if entry.link:
             failed = entry.link.read.status.startswith("串口故障")
+            if not entry.control.safe_to_release:
+                self.unconfirmed_ports.add(entry.port.name)
+            elif entry.control.disable_verified:
+                self.unconfirmed_ports.discard(entry.port.name)
             release_status = entry.link.close()
             entry.link = None
             if not failed:
@@ -256,6 +327,10 @@ class JointWindow(W.QMainWindow):
             self.notice.setText(f"档案读取失败 · {exc}")
 
     def request(self, action):
+        if self.simulated:
+            return
+        if self.spatial.future is not None and action != "disable":
+            return
         if action == "disable":
             yes = W.QMessageBox.question(self, "确认保持后失能",
                                          f"请确认{self.arm_choice.currentText()}已可靠支撑。"
@@ -266,6 +341,8 @@ class JointWindow(W.QMainWindow):
                 return
         try:
             self.links[self.group].control.request(action)
+            if self.spatial.future is not None:
+                self.spatial.stop("已中止点位执行", hold=False)
             self.notice.setText({
                 "enable": "已提交使能请求。",
                 "disable": "已撤销位置目标，等待静止后失能。",
@@ -276,6 +353,8 @@ class JointWindow(W.QMainWindow):
             self.notice.setText(str(exc))
 
     def submit(self, key, tick):
+        if self.simulated or self.spatial.future is not None:
+            return
         entry = self.links[self.group]
         joint = self.state(self.group).joints[key]
         lo, hi = joint.bounds
@@ -288,7 +367,14 @@ class JointWindow(W.QMainWindow):
         except ValueError as exc:
             self.notice.setText(str(exc))
 
+    def return_home(self):
+        """Open the shared execution view to show progress and offer Stop."""
+        self.tabs.setCurrentWidget(self.spatial)
+        self.spatial.return_home()
+
     def send_drafts(self):
+        if self.simulated or self.spatial.future is not None:
+            return
         entry = self.links[self.group]
         joints = self.state(self.group).joints
         for key, value in entry.drafts.items():
@@ -317,6 +403,18 @@ class JointWindow(W.QMainWindow):
                                for key, axis in state.joints.items()})
 
     def refresh_status(self):
+        if self.simulated:
+            self.scene_choice.setEnabled(True)
+            for widget in (self.port_choice, self.refresh_button, self.connect_button,
+                           self.enable_button, self.resume_button, self.disable_button):
+                widget.setEnabled(False)
+            self.resume_button.hide()
+            self.arm_states.setText("纯软件仿真 · 物理位置和速度反馈")
+            self.enable_status.clear()
+            self.view_state.setText("MuJoCo 实际姿态" if not self.spatial.sim_error else "仿真反馈失效")
+            return None
+        self.refresh_button.setEnabled(True)
+        self.connect_button.setEnabled(True)
         snapshots = {group: self.state(group) for group in self.links}
         entry, state = self.links[self.group], snapshots[self.group]
         self.scene_choice.setEnabled(not any(item.link for item in self.links.values()))
@@ -376,6 +474,10 @@ class JointWindow(W.QMainWindow):
         return snapshots
 
     def view(self, snapshots=None):
+        if self.simulated:
+            qpos = (self.spatial.last_sim_pose if self.spatial.sim_error
+                    else self.spatial.simulation.data.qpos).copy()
+            return preview(self.scene, f"sim-{self.file.model_version}", qpos)
         if snapshots is None:
             snapshots = {g: self.state(g) for g in self.links}
         qpos = self.scene.default_q.copy()
@@ -387,10 +489,29 @@ class JointWindow(W.QMainWindow):
         return preview(self.scene, f"joint-{self.file.model_version}", qpos)
 
     def tick(self):
-        view = self.view(self.refresh_status())
+        snapshots = self.refresh_status()
+        if self.simulated:
+            self.spatial.update_simulation(UI_MS / 1000)
+        else:
+            self.spatial.update_feedback(snapshots)
+        busy = self.spatial.future is not None
+        self.arm_choice.setEnabled(len(self.links) > 1 and not busy)
+        self.tabs.setTabEnabled(0, not busy and not self.simulated)
+        self.enable_button.setEnabled(self.enable_button.isEnabled() and not busy)
+        self.resume_button.setEnabled(self.resume_button.isEnabled() and not busy)
+        view = self.view(snapshots)
+        point = self.spatial.xyz if self.tabs.currentWidget() is self.spatial else None
+        self.viewport.point = point
+        if point is not None:
+            view.arms[self.group].target = Target(view.session, "manual", self.group, 0., tuple(point))
+            view.arms[self.group].manual = view.arms[self.group].target
+            view.arms[self.group].tcp = self.spatial.key
+            view.arms[self.group].algorithm = "PSO"
+            view.preview_group = None
+        self.viewport.space_active = point is not None
         camera = self.viewport.camera
         key = (view.session, view.qpos.tobytes(), self.viewport.size(), camera.lookat.tobytes(),
-               camera.distance, camera.azimuth, camera.elevation)
+               camera.distance, camera.azimuth, camera.elevation, None if point is None else tuple(point))
         if key != self.render_key:
             self.render_key = key
             try:
@@ -401,6 +522,8 @@ class JointWindow(W.QMainWindow):
 
     def closeEvent(self, event):
         self.timer.stop()
+        self.spatial.stop()
+        self.spatial.pool.shutdown(wait=False, cancel_futures=True)
         for entry in self.links.values():
             if entry.link:
                 entry.link.close()
@@ -408,7 +531,7 @@ class JointWindow(W.QMainWindow):
         super().closeEvent(event)
 
 
-def main(argv=None):
+def main(argv=None, *, spatial=False):
     parser = argparse.ArgumentParser(description=TITLE)
     parser.add_argument("--scene", default=DEFAULT_SCENE)
     parser.add_argument("--local", type=Path, help="工作台与标定、控制共用的档案目录")
@@ -420,7 +543,7 @@ def main(argv=None):
     app.setStyle("Fusion")
     app.setApplicationName(TITLE)
     try:
-        window = JointWindow(Archive(args.local) if args.local else Archive(), args.scene)
+        window = JointWindow(Archive(args.local) if args.local else Archive(), args.scene, spatial=spatial)
     except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
         if args.smoke:
             print(f"Joint UI failed: {exc}", file=sys.stderr)

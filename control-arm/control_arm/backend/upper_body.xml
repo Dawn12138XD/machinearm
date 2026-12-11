@@ -1,0 +1,31 @@
+<mujoco model="arm4_upper_body">
+  <option timestep=".002" integrator="implicitfast"/>
+  <visual>
+    <global offwidth="1280" offheight="720"/>
+    <headlight ambient=".18 .18 .18" diffuse=".48 .48 .48" specular=".25 .25 .25"/>
+  </visual>
+  <worldbody>
+    <light name="key" pos="1 -2 4" dir="0 0 -1"/>
+    <light name="fill" pos=".7 2.8 2.7" dir="0 -1 -.5" castshadow="false"
+           ambient=".07 .07 .07" diffuse=".28 .28 .28" specular=".05 .05 .05"/>
+    <light name="left_arm_fill" pos=".6 1.6 2.2" dir="-.6 -1.6 -.9"
+           directional="true" castshadow="false" diffuse=".22 .22 .22"/>
+    <light name="right_arm_fill" pos=".6 -1.6 2.2" dir="-.6 1.6 -.9"
+           directional="true" castshadow="false" diffuse=".22 .22 .22"/>
+    <geom name="ground" type="plane" size="8 8 .1" rgba=".34 .37 .40 1"/>
+    <!-- Torso origin is the shoulder center. The upright begins at floor level. -->
+    <body name="torso" pos="0 0 .65">
+      <geom name="upright" type="box" pos="0 0 -.325" size=".075 .075 .325" rgba=".17 .21 .27 1"/>
+      <geom name="shoulder_beam" type="box" size=".075 .16 .075" rgba=".23 .29 .36 1"/>
+      <site name="shoulder_origin" size=".002" rgba="0 0 0 0"/>
+      <frame name="left_mount" pos="0 .16 0" quat=".7071067811865476 -.7071067811865476 0 0">
+        <site name="left_mount_reference" size=".002" rgba="0 0 0 0"/>
+      </frame>
+      <frame name="right_mount" pos="0 -.16 0" quat=".7071067811865476 .7071067811865476 0 0">
+        <site name="right_mount_reference" size=".002" rgba="0 0 0 0"/>
+      </frame>
+      <camera name="left" pos=".08 .06 .13" xyaxes="0 -1 0 0 0 1" fovy="55"/>
+      <camera name="right" pos=".08 -.06 .13" xyaxes="0 -1 0 0 0 1" fovy="55"/>
+    </body>
+  </worldbody>
+</mujoco>

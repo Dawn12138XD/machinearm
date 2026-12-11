@@ -1,0 +1,17 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "STM32 Motor: ST-Link Debug",
+            "type": "cortex-debug",
+            "request": "launch",
+            "servertype": "stlink",
+            "device": "STM32H723VG",
+            "executable": "${workspaceFolder}/build/dm_motor_h7.elf",
+            "cwd": "${workspaceFolder}",
+            "preLaunchTask": "STM32 Motor: Build",
+            "armToolchainPath": "C:/Users/FREE/AppData/Local/stm32cube/bundles/gnu-tools-for-stm32/14.3.1+st.2/bin",
+            "stlinkPath": "C:/Users/FREE/AppData/Local/stm32cube/bundles/stlink-gdbserver/7.14.0+st.2/bin/ST-LINK_gdbserver.exe"
+        }
+    ]
+}

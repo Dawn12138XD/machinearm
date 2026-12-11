@@ -166,16 +166,16 @@ machinearm/
 #### 方式 B：终端命令行启动（支持丰富调优参数）
 ```powershell
 # 1. 默认 GPU 加速训练 (弹出 Matplotlib 实时 4 折线动态监控看板，自动继承上次权重)
-& "D:\software\Anaconda\envs	88\python.exe" ttt/PPO/train.py --vis_plot
+& "D:\software\Anaconda\envs\t88\python.exe" ttt/PPO/train.py --vis_plot
 
 # 2. 边训练边看 3D 物理窗口 (3D 机械臂实时渲染推演)
-& "D:\software\Anaconda\envs	88\python.exe" ttt/PPO/train.py --render --vis_plot
+& "D:\software\Anaconda\envs\t88\python.exe" ttt/PPO/train.py --render --vis_plot
 
 # 3. 极速纯无头后台训练 (关闭绘图与 3D 窗口，专用于快速产出大量步数)
-& "D:\software\Anaconda\envs	88\python.exe" ttt/PPO/train.py --no_vis --total_steps 500000
+& "D:\software\Anaconda\envs\t88\python.exe" ttt/PPO/train.py --no_vis --total_steps 500000
 
 # 4. 开启 6-DOF 全位姿控制模式
-& "D:\software\Anaconda\envs	88\python.exe" ttt/PPO/train.py --pose_mode --vis_plot
+& "D:\software\Anaconda\envs\t88\python.exe" ttt/PPO/train.py --pose_mode --vis_plot
 ```
 
 ### 6.2 增量断点续训与参数持续累积优化机制 (Continuous Incremental Training)
@@ -190,21 +190,24 @@ machinearm/
    - **指定快照断点**：`python ttt/PPO/train.py --load_path checkpoints/model_step_50000.pt`。
 
 ### 6.3 启动 3D 交互式推断验证（鼠标拖拽目标小球实时跟随）
-#### 方式 A：双击运行快捷脚本
-双击运行 [`ttt/PPO/test_ppo.bat`](test_ppo.bat) 即可开启 3D 交互视窗。
+#### 从统一菜单或快捷脚本启动
 
-#### 方式 B：终端启动
+双击 [../start.bat:35](../start.bat#L35)，选 **2 PPO 策略回放**，再选与本地权重匹配的 arm4 原版、最终版或最终带夹爪版。选择 `N` 直接启动 MuJoCo，选择 `Y` 后输入 STM32 控制板的 COM 口。只读检测先发 `0x30` 查询七轴状态，再发 Ping。终端显示实际角度、状态等反馈，收到有效 `0x81` 后释放串口并进入回放。串口打开或状态查询失败时停在终端，`Q` 可退出。策略回放的动作由 MuJoCo 执行。[../start.bat:55](../start.bat#L55) · [../dm_motor_serial/__main__.py:16](../dm_motor_serial/__main__.py#L16) · [控制板串口说明](../../README.md#控制板串口与只读检查)
+
+也可双击 `test_ppo.bat`，直接加载 arm4 原版的本地权重并打开 3D 交互视窗。[test_ppo.bat:1](test_ppo.bat#L1) · [test.py:318](test.py#L318)
+
+#### 从终端启动
 ```powershell
 # 启动 3D 视窗，双击红球按住 Ctrl+右键任意拖动，机械臂实时跟随
-& "D:\software\Anaconda\envs	88\python.exe" ttt/PPO/test.py
+& "D:\software\Anaconda\envs\t88\python.exe" ttt/PPO/test.py
 
 # 运行 50 轮全域基准压力测试 (统计毫米级误差与达标率)
-& "D:\software\Anaconda\envs	88\python.exe" ttt/PPO/test.py --benchmark --trials 50
+& "D:\software\Anaconda\envs\t88\python.exe" ttt/PPO/test.py --benchmark --trials 50
 ```
 
 ### 6.4 导出为生产级标准 ONNX 格式
 ```powershell
-& "D:\software\Anaconda\envs	88\python.exe" ttt/PPO/export_onnx.py
+& "D:\software\Anaconda\envs\t88\python.exe" ttt/PPO/export_onnx.py
 ```
 - 模型将自动保存至 [`ttt/PPO/checkpoints/actor.onnx`](checkpoints/actor.onnx)，并自动执行 ONNX Runtime 数值对齐校验（误差 $< 10^{-8}$）。
 
