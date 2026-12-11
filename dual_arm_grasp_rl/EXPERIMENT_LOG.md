@@ -117,3 +117,55 @@
     - 左臂在 Stage 2 仍存在 `45%` vs 右臂 `80%` 的抓持差距，下一步需在新混合 IK 的大桌面交接态上微调/蒸馏拉齐左臂 Grasp。
   - **当前保留最优可用资产**：
     - 全桌面综合与 Stage 2 最强：[`handoff_merged_best.pt`](checkpoints/handoff_merged_best.pt)（新大 `Stage 2: 35.0%`, `R=80.0%`）。
+
+
+---
+
+## 迭代 8：IK 顶桌面卡死根因诊断与防碰撞退避/限位排斥补丁（`2026-12-11 20:51`）
+
+- **因为什么（为什么会顶着台面卡死）**：
+  1. **关节空间直线插值走出下凹弧线**：阶段 A 执行 `dq = q_star - q` 时，7 个关节同步线性插值在三维笛卡尔空间里映射为弯曲弧线；当 `q_star` 与当前 `q` 跨度过大（实测 `ep=9/12` 达 `1.66 ~ 2.96 rad`）时，弧线中段向下沉降，直接扫进支撑台或主工作台（`z=0.32m`）；
+  2. **IK 仅求解几何末端 `site` 忽略连杆体积**：`_solve_global_ik` 仅关注 `gripper_tip` 坐标，不检测前臂、手腕（`joint7` 到指尖长达 `~15cm`）或夹爪外壳是否刮碰台面或 `11cm` 宽支撑台；
+  3. **位置伺服执行器遇阻持续硬推**：连杆/手腕一旦被台面顶住停滞，位置伺服 `data.ctrl` 仍持续向台面内累加目标角度，导致物理摩擦力与按压力越顶越死（实测 `ep=9/12` 关节限位余量高达 `0.219 ~ 0.419 rad`，并非顶限位而是顶桌面）；
+  4. **高空航点未约束肘部姿态**：原高空航点仅抬高末端 `tip`，大范围边缘点为凑腕部 `yaw` 对齐易压低肘部导致“指尖在上飞、肘腕在下撞桌”。
+- **提出了什么**：
+  - 在不改动核心架构的前提下，对混合 IK 增加三项防顶死与防贴限位机制：**同构近解防翻肘惩罚** + **远距离进度卡死检测与垂直抬臂脱困** + **Box-QP 关节限位排斥势垒梯度**。
+- **改变了什么（算法与实现）**：
+  - [`dual_arm_env.py` · `_solve_global_ik`](dual_arm_env.py)：提高 `dist_q` 权重至 `0.35` 并对 `max|q - q_current| > 1.5 rad` 的翻肘异构分支施加 `4.0` 倍超额惩罚，优先同构就地收敛；
+  - [`dual_arm_env.py` · `compute_ik_reach_action`](dual_arm_env.py)：新增 `_ik_last_dist / _ik_stall_steps / _ik_escape_steps` 状态，仅在远距离阶段 A（`dist_to_target > 0.06m`）连续 `12` 步进度 `< 2mm` 时触发 `8` 步垂直抬臂（Box-QP 避障脱困并清空缓存重解）；
+  - 在阶段 B Box-QP 正则项加入关节限位排斥梯度 $1/d_{\text{hi}} - 1/d_{\text{lo}}$（限幅 `[-1.5, 1.5]`），提前把贴近边界的关节拉回安全区。
+- **让什么部分得以提升与“验尸”复盘**：
+  - **做得好的**：
+    - `test_env.py` 全部通过（`ALL TESTS PASSED`）；
+    - Reach 基准测试（20 回合）：`Stage 0` `8.7 / 19.0` 步（`0/20` 失败），`Stage 1` `34.6 / 35.2` 步，`Stage 2` 左 `66.9` 步（`2/20` 失败） / 右 `51.7` 步（`0/20` 失败）；
+    - 新大 `Stage 2` 端到端测试（[`handoff_merged_best.pt`](checkpoints/handoff_merged_best.pt)）：此前顶死失败的 `ep=09` 左臂成功脱困抓起（`left=True, lift=0.062m`），双臂同时成功率保持 **`35.0%`**（`L=40.0%, R=70.0%`）。
+  - **做得坏的与下一步**：
+    - `Stage 1` 与 `Stage 2` 仍各有 `1~3/20` 极难边缘点在 200 步内未完成 Reach（`Stage 2` 左臂 `40%` 仍明显低于右臂 `70%`）；
+    - 下一步应先基于当前稳定版混合 IK 跑一轮 `--ik-handoff` 微调（及右→左对称蒸馏），让左右 Grasp 策略对齐新大桌面交接分布并拉齐左臂。
+
+
+---
+
+## 迭代 9：新大桌面 `--ik-handoff` + PBRS + Critic Warmup 增量微调（`2.30M -> 2.60M`，`2026-12-11 21:24`）
+
+- **因为什么**：
+  1. Stage 2 桌面面积扩大 1.9 倍且引入防顶死混合 IK 与腕部 Yaw 对齐后，原 [`handoff_merged_best.pt`](checkpoints/handoff_merged_best.pt) 存在分布偏移，大桌面 Stage 2 左臂仅 `40.0%`、双臂仅 `35.0%`。
+- **提出了什么**：
+  - 在不覆盖原最优 `checkpoints/` 的前提下，以 `handoff_merged_best.pt` 为起点，启用 `--phase grasp --ik-handoff --progress-reward --critic-warmup-steps 15000 --mix-stages --lr 4e-5`，在新大桌面真实交接态上增量微调 `300,000` 步（保存至 `dual_arm_grasp_rl/checkpoints_v2/`）。
+- **改变了什么（算法与实现）**：
+  - 全程开启 15k 步 `Critic Warmup` 防止切入 PBRS 时冲击 Actor；
+  - `dual_arm_env.py` 阶段 B Box-QP 位置跟踪增益调至 `12.0`（保留 `MAX_DELTA_Q=0.05` 限幅），消除最后 4cm 磨蹭。
+- **让什么部分得以提升与“验尸”复盘**：
+  - **训练期表现**：`Critic Warmup` 后 `vf` 全程稳在 `19.1 ~ 49.1`，混合窗口成功率末段稳步冲至 **`65.0%`**（左臂窗口峰值 **`70%`**、右臂 **`78%`**，`ent` 收敛至 `0.51`）。
+  - **全 Stage 确定性评估（`eval.py --reach-mode ik`, 20 回合）**：
+    - `checkpoints_v2/pbrs_clean_best_grasp_model.pt`：`Stage 0: L=35.0% / R=85.0% / Both=30.0%`；`Stage 1: 45.0% / 70.0% / 30.0%`；`Stage 2: 30.0% / 65.0% / 20.0%`；
+    - `checkpoints_v2/pbrs_clean_grasp_model.pt`：`Stage 0: L=35.0% / R=85.0% / Both=35.0%`；`Stage 1: 35.0% / 65.0% / 30.0%`；`Stage 2: 30.0% / 70.0% / 30.0%`。
+  - **同种子 `Stage 2` 失败归因“验尸”（`seed=42`, `pbrs_clean_grasp_model.pt`, 20 回合）**：
+    - `left: ok=11/20 (55.0%), ik_fail=2, drop=2, pinch_no_lift=1, hover=4, avg_max_lift=0.100m`
+    - `right: ok=12/20 (60.0%), ik_fail=1, drop=3, pinch_no_lift=1, hover=3, avg_max_lift=0.142m`
+  - **做得好的与坏的**：
+    - **好**：右臂在 `Stage 0` 刷新全历史最高 **`85.0%`**；同 `seed=42` 大桌面 `Stage 2` 下左臂 `hover` 由 `7` 降至 `4`、成功由 `8/20` 升至 `11/20`（`55.0%`），左右臂已接近均衡（`55% vs 60%`）。
+    - **坏**：因 `mix_stages` 下 `50%` 新大 Stage 2 且训练期带 `ent=0.51~0.65` 探索噪声，右臂在新大 `Stage 2` 的 `drop=3` 略升、未超过原 `handoff_merged_best.pt` 在无 `seed` 随机评估上的 `35.0%` 双臂均值；若需继续突破 `60%+`，下一步建议直接用高分右臂（`Stage 0: 85% / Stage 2: 70~80%`）对左臂做 **$C_2$ 对称镜像蒸馏 + 短微调**。
+  - **当前保留可用资产**：
+    - 原主力全桌面资产完好保留：[`handoff_merged_best.pt`](checkpoints/handoff_merged_best.pt)；
+    - 新版 `Stage 0` 右臂新高资产：[`checkpoints_v2/pbrs_clean_grasp_model.pt`](checkpoints_v2/pbrs_clean_grasp_model.pt)。

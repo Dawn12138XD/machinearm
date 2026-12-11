@@ -198,6 +198,9 @@ class DualArmGraspEnv:
         self._ik_data = mj.MjData(self.model)
         mj.mj_forward(self.model, self._ik_data)
         self._ik_goal_cache: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+        self._ik_last_dist: Dict[str, float] = {"left": float("inf"), "right": float("inf")}
+        self._ik_stall_steps: Dict[str, int] = {"left": 0, "right": 0}
+        self._ik_escape_steps: Dict[str, int] = {"left": 0, "right": 0}
 
     def set_stage(self, stage: int) -> None:
         """切换课程学习阶段 (0, 1, 2)。"""
@@ -211,6 +214,10 @@ class DualArmGraspEnv:
         mj.mj_resetData(self.model, self.data)
         self.step_count = 0
         self._ik_goal_cache.clear()
+        for side in SIDES:
+            self._ik_last_dist[side] = float("inf")
+            self._ik_stall_steps[side] = 0
+            self._ik_escape_steps[side] = 0
         cfg = CURRICULUM_STAGES[self.stage]
 
         for side in SIDES:
@@ -685,11 +692,13 @@ class DualArmGraspEnv:
             rot_cost = (1.0 - float(np.dot(xmat[:, 0], des_x))) + 0.10 * (1.0 - float(np.dot(xmat[:, 1], des_y)))
             margin = float(np.min(np.minimum(q - self._arm_qmin[side], self._arm_qmax[side] - q)))
             dist_q = float(np.linalg.norm(q - q_current))
-            score = pos_cost * 25.0 + rot_cost * 1.5 - min(margin, 0.25) * 0.2 + dist_q * 0.05
+            max_qdiff = float(np.max(np.abs(q - q_current)))
+            flip_pen = max(0.0, max_qdiff - 1.5) * 4.0
+            score = pos_cost * 25.0 + rot_cost * 1.5 - min(margin, 0.25) * 0.25 + dist_q * 0.35 + flip_pen
             if score < best_score:
                 best_score = score
                 best_q = q.copy()
-                if pos_cost < 0.006 and float(np.dot(xmat[:, 0], des_x)) > 0.95 and margin > 0.06:
+                if pos_cost < 0.006 and float(np.dot(xmat[:, 0], des_x)) > 0.95 and margin > 0.06 and max_qdiff < 1.5:
                     break
         return best_q
 
@@ -723,29 +732,55 @@ class DualArmGraspEnv:
             q_star = cached[1]
 
         dist_to_target = float(np.linalg.norm(target_pos - tip))
+        if dist_to_target < self._ik_last_dist[side] - 0.002:
+            self._ik_stall_steps[side] = 0
+        else:
+            self._ik_stall_steps[side] += 1
+        self._ik_last_dist[side] = dist_to_target
+
+        if self._ik_escape_steps[side] > 0:
+            self._ik_escape_steps[side] -= 1
+            if self._ik_escape_steps[side] == 0:
+                self._ik_goal_cache.pop(side, None)
+                self._ik_stall_steps[side] = 0
+        elif dist_to_target > 0.060 and self._ik_stall_steps[side] >= 12:
+            # 仅在远距离阶段 A 检测物理卡死/顶桌面：触发 8 步垂直抬臂 + 笛卡尔避障脱困
+            self._ik_escape_steps[side] = 8
+            self._ik_stall_steps[side] = 0
+
         q_diff = q_star - q
-        if dist_to_target > 0.045 and float(np.max(np.abs(q_diff))) > 0.04:
+        if self._ik_escape_steps[side] == 0 and dist_to_target > 0.045 and float(np.max(np.abs(q_diff))) > 0.04:
             # 阶段 A：关节空间全速直达 q*
             dq = q_diff
         else:
-            # 阶段 B：带硬关节限位与速度边界的有界 QP-IK 闭环精修（若 q* 有误差也由闭环兜底）
+            # 阶段 B：带硬关节限位与排斥梯度的有界 QP-IK 闭环精修 / 脱困
             j7_xmat = self.data.xmat[self._j7_body_id[side]].reshape(3, 3)
-            pos_err = target_pos - tip
+            if self._ik_escape_steps[side] > 0:
+                escape_target = np.array([tip[0] + 0.35 * (obj[0] - tip[0]), tip[1] + 0.35 * (obj[1] - tip[1]), max(tip[2] + 0.08, obj[2] + 0.11)], dtype=np.float64)
+                pos_err = escape_target - tip
+            else:
+                pos_err = target_pos - tip
             rot_err = np.cross(j7_xmat[:, 0], des_x) + 0.12 * np.cross(j7_xmat[:, 1], des_y)
 
             jacp = np.zeros((3, self.model.nv), dtype=np.float64)
             jacr = np.zeros((3, self.model.nv), dtype=np.float64)
             mj.mj_jacSite(self.model, self.data, jacp, jacr, self._tip_site_id[side])
 
+            # 关节限位排斥势垒梯度，提前将贴近限位的关节拉回安全区
+            d_hi = np.maximum(self._arm_qmax[side] - q, 0.02)
+            d_lo = np.maximum(q - self._arm_qmin[side], 0.02)
+            limit_grad = np.clip(1.0 / d_hi - 1.0 / d_lo, -1.5, 1.5)
+            reg_dq = 0.05 * (HOME_Q[side] - q) - 0.03 * limit_grad
+
             A = np.vstack([
-                jacp[:, didx] * 8.0,
-                jacr[:, didx] * 1.1,
-                np.eye(7) * 0.03,
+                jacp[:, didx] * 12.0,
+                jacr[:, didx] * 1.2,
+                np.eye(7) * 0.04,
             ])
             b = np.concatenate([
-                pos_err * 8.0,
-                rot_err * 1.1,
-                0.03 * 0.05 * (HOME_Q[side] - q),
+                pos_err * 12.0,
+                rot_err * 1.2,
+                0.04 * reg_dq,
             ])
             lb = np.maximum(self._arm_qmin[side] - q, -MAX_DELTA_Q)
             ub = np.minimum(self._arm_qmax[side] - q, MAX_DELTA_Q)

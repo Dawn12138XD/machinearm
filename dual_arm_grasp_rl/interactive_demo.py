@@ -420,7 +420,9 @@ class DemoController:
                     if need_render:
                         self._render_on_owner_thread_locked(renderer)
                 dt = time.perf_counter() - t0
-                time.sleep(max(0.005, 0.030 - dt))
+                all_in_grasp = self.in_grasp["left"] and self.in_grasp["right"]
+                target_period = 0.026 if all_in_grasp else 0.016
+                time.sleep(max(0.004, target_period - dt))
         finally:
             renderer.close()
 
