@@ -804,6 +804,52 @@ class DualArmGraspEnv:
         """返回左右臂当前的物理有界 IK Reach 动作字典。"""
         return {side: self.compute_ik_reach_action(side) for side in SIDES}
 
+    def compute_ik_retract_action(self, side: str, safe_z: float) -> np.ndarray:
+        """生成张爪垂直抬升避障的 Box-QP IK 动作，用于顶死解套或掉落恢复。"""
+        qidx = self._arm_qpos_idx[side]
+        didx = self._arm_dof_idx[side]
+        q = self.data.qpos[qidx].copy()
+        tip = self.data.site_xpos[self._tip_site_id[side]].copy()
+        j7_xmat = self.data.xmat[self._j7_body_id[side]].reshape(3, 3)
+
+        target_pos = np.array([tip[0], tip[1], float(safe_z)], dtype=np.float64)
+        pos_err = target_pos - tip
+        des_x = np.array([0.15, 0.0, -0.988], dtype=np.float64)
+        des_x /= np.linalg.norm(des_x)
+        rot_err = np.cross(j7_xmat[:, 0], des_x)
+
+        jacp = np.zeros((3, self.model.nv), dtype=np.float64)
+        jacr = np.zeros((3, self.model.nv), dtype=np.float64)
+        mj.mj_jacSite(self.model, self.data, jacp, jacr, self._tip_site_id[side])
+
+        d_hi = np.maximum(self._arm_qmax[side] - q, 0.02)
+        d_lo = np.maximum(q - self._arm_qmin[side], 0.02)
+        limit_grad = np.clip(1.0 / d_hi - 1.0 / d_lo, -1.5, 1.5)
+        reg_dq = 0.08 * (HOME_Q[side] - q) - 0.03 * limit_grad
+
+        A = np.vstack([
+            jacp[:, didx] * 12.0,
+            jacr[:, didx] * 1.2,
+            np.eye(7) * 0.05,
+        ])
+        b = np.concatenate([
+            pos_err * 12.0,
+            rot_err * 1.2,
+            0.05 * reg_dq,
+        ])
+        lb = np.maximum(self._arm_qmin[side] - q, -MAX_DELTA_Q)
+        ub = np.minimum(self._arm_qmax[side] - q, MAX_DELTA_Q)
+        ub = np.maximum(ub, lb + 1e-6)
+        dq = _solve_box_qp(A, b, lb, ub)
+        max_abs = float(np.max(np.abs(dq)))
+        if max_abs > MAX_DELTA_Q:
+            dq = dq * (MAX_DELTA_Q / max_abs)
+
+        act = np.zeros(ACT_DIM, dtype=np.float32)
+        act[:7] = np.clip(dq / MAX_DELTA_Q, -1.0, 1.0)
+        act[7] = -1.0
+        return act
+
     def _move_to_pregrasp(self, side: str, target_pos: np.ndarray, n_iters: int = 25) -> None:
         """使用阻尼最小二乘 IK 将指定臂快速移至方块上方预抓取位姿，供 grasp 阶段起步。"""
         qidx = self._arm_qpos_idx[side]

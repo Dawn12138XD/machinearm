@@ -100,7 +100,13 @@ class DemoController:
 
         self.mode = "IDLE"  # IDLE | RUNNING | DONE
         self.in_grasp: Dict[str, bool] = {"left": False, "right": False}
+        self.arm_state: Dict[str, str] = {"left": "reach", "right": "reach"}  # reach | grasp | retract | safe_hold
         self.side_phases: Dict[str, str] = {"left": "reach", "right": "reach"}
+        self._jam_steps: Dict[str, int] = {"left": 0, "right": 0}
+        self._prev_grasp_tip: Dict[str, np.ndarray | None] = {"left": None, "right": None}
+        self._retract_steps: Dict[str, int] = {"left": 0, "right": 0}
+        self._retract_target_z: Dict[str, float] = {"left": 0.50, "right": 0.50}
+        self._recovery_count: Dict[str, int] = {"left": 0, "right": 0}
         self.obs: Dict[str, np.ndarray] = {}
         self.last_info: Dict[str, Any] = {}
         self.cube_pose: Dict[str, Dict[str, float]] = {}
@@ -260,7 +266,12 @@ class DemoController:
             self.env._ik_stall_steps[side] = 0
             self.env._ik_escape_steps[side] = 0
         self.in_grasp = {"left": False, "right": False}
+        self.arm_state = {"left": "reach", "right": "reach"}
         self.side_phases = {"left": "reach", "right": "reach"}
+        self._jam_steps = {"left": 0, "right": 0}
+        self._prev_grasp_tip = {"left": None, "right": None}
+        self._retract_steps = {"left": 0, "right": 0}
+        self._recovery_count = {"left": 0, "right": 0}
         self.obs = {side: self.env._get_side_obs(side) for side in SIDES}
         self.last_info = {}
 
@@ -271,7 +282,12 @@ class DemoController:
             self.mode = "IDLE"
             self.obs = self.env.reset(stage=self.stage)
             self.in_grasp = {"left": False, "right": False}
+            self.arm_state = {"left": "reach", "right": "reach"}
             self.side_phases = {"left": "reach", "right": "reach"}
+            self._jam_steps = {"left": 0, "right": 0}
+            self._prev_grasp_tip = {"left": None, "right": None}
+            self._retract_steps = {"left": 0, "right": 0}
+            self._recovery_count = {"left": 0, "right": 0}
             self.last_info = {}
             self._sync_cube_pose_from_env()
             self._render_frame_locked()
@@ -364,31 +380,83 @@ class DemoController:
             return self._build_state_locked()
 
     def _step_once_locked(self) -> None:
-        for side in SIDES:
-            tip = self.env.data.site_xpos[self.env._tip_site_id[side]]
-            obj = self.env.data.xpos[self.env._obj_body_id[side]]
-            pre_dist = float(np.linalg.norm((obj + np.array([0.0, 0.0, PREGRASP_Z_OFFSET])) - tip))
-            dist = float(np.linalg.norm(obj - tip))
-            align = max(0.0, float(-self.env.data.xmat[self.env._j7_body_id[side]].reshape(3, 3)[2, 0]))
-            f_hit, m_hit = self.env._inspect_pad_contacts()[side]
-            if not self.in_grasp[side] and pre_dist < 0.024 and align > 0.90:
-                self.in_grasp[side] = True
-            elif self.in_grasp[side] and dist > 0.080 and not (f_hit or m_hit):
-                self.in_grasp[side] = False
-
         r_acts = self.env.compute_ik_reach_actions()
         g_acts, *_ = self.grasp_agent.act_pair(self.obs, deterministic=True)
         act_dict = {}
         side_phases = {}
+
         for side in SIDES:
-            if self.in_grasp[side]:
+            tip = self.env.data.site_xpos[self.env._tip_site_id[side]].copy()
+            obj = self.env.data.xpos[self.env._obj_body_id[side]].copy()
+            surf_z = float(self.env._surface_z[side])
+            pre_dist = float(np.linalg.norm((obj + np.array([0.0, 0.0, PREGRASP_Z_OFFSET])) - tip))
+            dist = float(np.linalg.norm(obj - tip))
+            align = max(0.0, float(-self.env.data.xmat[self.env._j7_body_id[side]].reshape(3, 3)[2, 0]))
+            f_hit, m_hit = self.env._inspect_pad_contacts()[side]
+            pinched = bool(self.last_info.get(f"{side}_pinched", False))
+            lift_h = max(0.0, float(obj[2]) - (surf_z + CUBE_HALF_SIZE))
+            state = self.arm_state[side]
+
+            if state == "reach":
+                obj_on_table = 0.295 <= float(obj[2]) <= 0.56 and 0.14 <= float(obj[0]) <= 0.58 and abs(float(obj[1])) <= 0.46
+                if not obj_on_table:
+                    self.arm_state[side] = "safe_hold"
+                    self._retract_target_z[side] = max(surf_z + 0.11, 0.50)
+                elif pre_dist < 0.024 and align > 0.90:
+                    self.arm_state[side] = "grasp"
+                    self.in_grasp[side] = True
+                    self._jam_steps[side] = 0
+                    self._prev_grasp_tip[side] = tip
+            elif state == "grasp":
+                prev_t = self._prev_grasp_tip[side]
+                disp = float(np.linalg.norm(tip - prev_t)) if prev_t is not None else 1.0
+                self._prev_grasp_tip[side] = tip
+
+                at_surface = float(tip[2]) <= surf_z + 0.028
+                if at_surface and not pinched and lift_h < 0.015 and disp < 0.0020:
+                    self._jam_steps[side] += 1
+                else:
+                    self._jam_steps[side] = 0
+
+                dropped_off = float(obj[2]) < surf_z - 0.030 and not pinched
+                lost_far = dist > 0.080 and not (f_hit or m_hit)
+                jammed = self._jam_steps[side] >= 15
+
+                if (dropped_off or lost_far or jammed) and self._recovery_count[side] < 3:
+                    self.arm_state[side] = "retract"
+                    self.in_grasp[side] = False
+                    self._jam_steps[side] = 0
+                    self._retract_steps[side] = 0
+                    self._retract_target_z[side] = max(surf_z, float(obj[2])) + 0.11
+                    self._recovery_count[side] += 1
+            elif state == "retract":
+                self._retract_steps[side] += 1
+                if float(tip[2]) >= self._retract_target_z[side] - 0.018 or self._retract_steps[side] >= 28:
+                    self.env._ik_goal_cache.pop(side, None)
+                    self.env._ik_last_tip[side] = None
+                    self.env._ik_stall_steps[side] = 0
+                    self.env._ik_escape_steps[side] = 0
+                    # 若方块掉落在工作台面内，重置其支撑参考面并回到 Reach 避障重抓；掉出桌外则悬停安全位
+                    in_table_xy = 0.16 <= float(obj[0]) <= 0.56 and abs(float(obj[1])) <= 0.44
+                    if float(obj[2]) >= 0.295 and in_table_xy:
+                        if float(obj[2]) < surf_z - 0.025:
+                            self.env._surface_z[side] = max(0.32, float(obj[2]) - CUBE_HALF_SIZE)
+                        self.arm_state[side] = "reach"
+                    else:
+                        self.arm_state[side] = "safe_hold"
+
+            cur = self.arm_state[side]
+            if cur == "grasp":
                 act_dict[side] = g_acts[side]
                 side_phases[side] = "grasp"
+            elif cur in ("retract", "safe_hold"):
+                act_dict[side] = self.env.compute_ik_retract_action(side, self._retract_target_z[side])
+                side_phases[side] = "reach"
             else:
                 act_dict[side] = r_acts[side]
                 side_phases[side] = "reach"
 
-        self.side_phases = side_phases
+        self.side_phases = {s: self.arm_state[s] for s in SIDES}
         self.obs, _, done, info = self.env.step(act_dict, side_phases=side_phases)
         self.last_info = info
         if done:

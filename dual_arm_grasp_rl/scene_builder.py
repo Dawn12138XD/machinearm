@@ -115,6 +115,19 @@ def _configure_arm_spec(arm_spec: mj.MjSpec, side: str) -> None:
         group=3,
         rgba=[0.5, 0.5, 0.5, 0.3],
     )
+    # 夹爪底座/双电机外壳简化防碰盒（x<=0.089m，避免手爪外壳横穿支撑台且不遮挡前端指垫）
+    j7.add_geom(
+        name="gripper_base_col",
+        type=mj.mjtGeom.mjGEOM_BOX,
+        pos=[0.055, -0.030, 0.025],
+        size=[0.034, 0.042, 0.045],
+        contype=4,
+        conaffinity=2,
+        solref=[0.004, 1.0],
+        solimp=[0.98, 0.995, 0.0005, 0.5, 2.0],
+        group=3,
+        rgba=[0.5, 0.5, 0.5, 0.3],
+    )
 
     # 增强夹爪伺服保持力，确保抓取 60g 方块时稳定不打滑
     for act in arm_spec.actuators:
@@ -158,6 +171,8 @@ def build_dual_arm_grasp_spec(
         conaffinity=3,
         condim=4,
         friction=[0.9, 0.01, 0.001],
+        solref=[0.004, 1.0],
+        solimp=[0.98, 0.995, 0.0005, 0.5, 2.0],
     )
     table.add_geom(
         name="worktable_base",
@@ -188,6 +203,8 @@ def build_dual_arm_grasp_spec(
             conaffinity=3,
             condim=4,
             friction=[1.0, 0.01, 0.001],
+            solref=[0.004, 1.0],
+            solimp=[0.98, 0.995, 0.0005, 0.5, 2.0],
         )
 
         cube = spec.worldbody.add_body(

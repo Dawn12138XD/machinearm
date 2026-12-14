@@ -273,3 +273,37 @@
 
    - **保留的最优资产**：`dual_arm_grasp_rl/checkpoints_v4/pbrs_clean_grasp_model.pt`（已同步至 `dual_arm_grasp_rl/checkpoints/v4_best_all.pt` 并设为 `interactive_demo.py` 默认权重）。
    - **演示视频**：[演示视频：iter14_v4_kl_anchor_stage2.mp4](videos/iter14_v4_kl_anchor_stage2.mp4)（Stage 2 连续 4 回合，`seed=42`，右臂 `3/4` 成功且最高抬升 `0.492m`）。
+
+---
+
+### Bug 修复 — 支撑台穿模与方块压陷修复（2026-12-14 17:38）
+
+- **复现现象**：交互演示台抓取过程中，小方块与黑色指垫半截陷进灰色支撑台顶面，白色指爪外壳也存在穿台现象。
+- **物理/代码根因**：
+  1. `scene_builder.py` 中 `worktable_top` 与 `{side}_pedestal_geom` 未设置高刚度接触参数，沿用 MuJoCo 默认偏软的 `solref=[0.02, 1.0]`，强关节伺服下压时把 `0.06 kg` 方块与指垫压陷进支撑台；
+  2. `arm4` 原生 `joint7`/`joint8` 白色外壳网格均为纯视觉几何体（`contype=0, conaffinity=0`）。
+- **修复实现及代码出处**：
+  - 在 [`scene_builder.py`](scene_builder.py)（`worktable_top` 与 `{side}_pedestal_geom`）显式设置硬接触参数 `solref=[0.004, 1.0]`、`solimp=[0.98, 0.995, 0.0005, 0.5, 2.0]`，大幅提升支撑面接触刚度，阻止方块与指垫被压陷穿入台面；
+  - 在 [`scene_builder.py`](scene_builder.py) `joint7` 上新增手爪底座简化防碰盒 `gripper_base_col`（`pos=[0.055, -0.030, 0.025], size=[0.034, 0.042, 0.045]`, `contype=4, conaffinity=2`），挡住手爪双圆筒电机外壳横穿高支撑台，同时不遮挡前端指垫。
+- **复测验证与全阶段评估对照表（`eval.py --reach-mode ik`, 20 eps/阶段）**：
+
+  | 模型版本 | 物理环境配置 | Stage 0 (L / R / Both) | Stage 1 (L / R / Both) | Stage 2 全桌面 (L / R / Both) |
+  | --- | --- | --- | --- | --- |
+  | `v4_best_all.pt` | 修复前（默认软接触 `solref=0.02`） | `80.0% / 90.0% / 75.0%` | `80.0% / 90.0% / 70.0%` | `80.0% / 90.0% / 70.0%` |
+  | **`v4_best_all.pt`** | **修复后（硬接触 + 手爪底座防碰盒 `gripper_base_col`）** | **`85.0% / 95.0% / 80.0%`** | **`70.0% / 90.0% / 60.0%`** | **`90.0% / 90.0% / 80.0%`** |
+
+- **演示视频**：[演示视频：iter14_base_col_stage2.mp4](videos/iter14_base_col_stage2.mp4)（Stage 2 连续 4 回合，`seed=42`）。
+
+---
+
+### Bug 修复 — 顶台卡死解套与掉落 IK 垂直避障重抓状态机（2026-12-14 17:55）
+
+- **复现现象**：抓偏后爪子持续顶死在支撑台顶面直到 200 步耗尽；方块夹偏掉落桌面后若直接切回 `reach`，爪子会斜着擦撞高支撑台侧壁，且参考高度 `_surface_z` 仍停留在原支撑台高度。
+- **物理/代码根因**：`interactive_demo.py` 原先只有 `reach <-> grasp` 二态切换（仅在 `dist > 0.080` 且无指垫接触时才退出 `grasp`），既无法识别“贴台无位移顶死”，也缺少“张爪垂直抬升越过支撑台”的避障过渡态。
+- **修复实现及代码出处**：
+  - 在 [`dual_arm_env.py`](dual_arm_env.py) 新增 `compute_ik_retract_action(side, safe_z)`，复用 Box-QP 生成张爪垂直抬升避障动作；
+  - 在 [`interactive_demo.py`](interactive_demo.py) `_step_once_locked` 升级为 `reach / grasp / retract / safe_hold` 状态机：检测到贴台连续 15 步位移 `< 2mm`（`jammed`）或方块掉落（`dropped_off`）或 `lost_far` 时，先切入 `retract` 张爪垂直抬升至高于支撑台 `11cm`，到位后动态更新掉落在桌面内方块的 `_surface_z` 再切回 `reach` 重抓（每回合每臂最多恢复 3 次，掉出桌外则切 `safe_hold` 悬停）。
+- **复测验证结果**：
+  - `test_env.py` 输出 `ALL TESTS PASSED`；
+  - 在用户视频同款失败位姿（`left=[0.326, 0.194, 0.436, 2.16]`、`right=[0.276, -0.305, 0.350, 0.45]`）下实测：左臂于 `step=031` 触发 `grasp -> retract` 抬升避障，`step=043` 切回 `reach`，`step=051` 二次切入 `grasp` 并最终成功抓取抬升 **`0.201m`**（`left_pinched=True, left_success=True`）；右臂也正常多次触发 `retract` 脱离台面未再顶死。
+- **演示视频**：[演示视频：iter14_retract_recovery.mp4](videos/iter14_retract_recovery.mp4)（同款失败位姿实测全过程）。
