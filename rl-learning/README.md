@@ -42,3 +42,14 @@ Gymnasium Robotics 提供机械臂、目标抽样、动作处理、奖励和成�
 已提供 `fetch` 运行。菜单 4、5、6 直接回车即可选中它。重新训练请用菜单 2 输入新名字。
 
 102400 步模型在 100 个独立测试目标上的成功率为 100%，平均末端误差 9.9 mm，平均回合累计奖励 -0.677。同一测试集上，随机初始化的 PPO 以确定性动作评估时成功率为 1%，平均误差 148.2 mm。训练历史见 [CSV](runs/fetch/metrics.csv)，最终结果见 [曲线](runs/fetch/curves.png) 和 [测试输出](runs/fetch/test.txt)。这些产物保留在本机实验目录。
+
+## 轨迹跟踪与反馈延迟诊断
+
+在本目录用 t88 运行 `python -B tracking_diagnostic.py`。该案例复用仿真环境，使用笛卡尔比例控制器跟踪同一条平面参考轨迹。对照组使用当前末端反馈，故障组使用额外延迟 4 个控制步（160 ms）的反馈。两组使用同一初始位置、参考、增益和位移指令限幅。本案例为 MuJoCo 仿真验证。
+
+程序打印三维跟踪误差的 RMSE、峰值和动作饱和步数，并在新目录 `runs/tracking-delay/` 保存 `tracking.csv` 和 `tracking.png`。CSV 记录每一步的参考位置、实际位置、控制器使用的反馈及其采样步、位移指令和误差。重复运行时用 `--output runs/tracking-delay-repeat` 指定新的目录。
+
+| 定位 | 代码入口 | 输入与输出 |
+| --- | --- | --- |
+| 修改参考轨迹、增益或延迟 | [tracking_diagnostic.py](tracking_diagnostic.py) 的参数与 `track(env, delay_steps)` | 从 [make_env](experiment.py#L22) 获得仿真，每步根据参考与历史反馈计算指令，返回初始位置和逐步记录 |
+| 查看诊断图或更换输出目录 | [tracking_diagnostic.py](tracking_diagnostic.py) 的 `plot(output, cases)` 与 `main()` | 配对逐步记录生成 CSV 和 PNG，误差使用当步执行后的实际位置 |

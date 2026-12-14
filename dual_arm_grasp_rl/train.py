@@ -34,6 +34,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--progress-reward", action="store_true", help="启用单调过程打分 S(s) + 严格 PBRS 重塑奖励")
     parser.add_argument("--critic-warmup-steps", type=int, default=0, help="续训切换奖励时冻结 Actor 仅热身 Critic 的步数")
     parser.add_argument("--mix-stages", action="store_true", help="按 20%/30%/50% 混合采样 Stage 0/1/2 防止微调遗忘")
+    parser.add_argument("--ent-coef", type=float, default=0.0005, help="PPO 熵正则系数（防熵坍塌可设为 0.002）")
+    parser.add_argument("--kl-anchor-coef", type=float, default=0.0, help="相对起始策略的 KL Anchor 锚定惩罚系数（防策略漂移）")
+    parser.add_argument("--min-logstd", type=float, default=-2.2, help="策略动作对数标准差下限（防熵坍塌至极小方差）")
+    parser.add_argument("--train-sides", type=str, default="left,right", help="参与梯度更新的机械臂（如 'right' 冻结左臂只微调右臂）")
     parser.add_argument("--device", type=str, default="cpu", help="训练设备 (cpu 或 cuda)")
     return parser.parse_args()
 
@@ -54,10 +58,15 @@ def main() -> None:
         ik_handoff_reset=args.ik_handoff,
         progress_reward=args.progress_reward,
     )
+    train_sides = tuple(s.strip() for s in args.train_sides.split(",") if s.strip())
     agent = SharedPPOAgent(
         obs_dim=env.obs_dim,
         action_dim=env.action_dim,
         lr=args.lr,
+        ent_coef=args.ent_coef,
+        kl_anchor_coef=args.kl_anchor_coef,
+        min_logstd=args.min_logstd,
+        train_sides=train_sides,
         buffer_steps=args.buffer_steps,
         device=args.device,
     )
@@ -72,7 +81,12 @@ def main() -> None:
         env.set_stage(meta["stage"])
         if args.critic_warmup_steps > 0:
             agent.reset_critic()
-        print(f"[续训] 已加载 {args.resume}, stage={env.stage}, total_steps={start_step}")
+        if args.kl_anchor_coef > 0.0:
+            agent.snapshot_anchor()
+        print(
+            f"[续训] 已加载 {args.resume}, stage={env.stage}, total_steps={start_step}, "
+            f"train_sides={agent.train_sides}, kl_anchor={args.kl_anchor_coef}, ent_coef={args.ent_coef}"
+        )
 
     save_dir = Path(args.save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
@@ -144,12 +158,17 @@ def main() -> None:
             l_rate = float(np.mean(left_successes)) if left_successes else 0.0
             r_rate = float(np.mean(right_successes)) if right_successes else 0.0
             succ_rate = 0.5 * (l_rate + r_rate)
+            sel_succ = (
+                r_rate
+                if agent.train_sides == ("right",)
+                else (l_rate if agent.train_sides == ("left",) else succ_rate)
+            )
             mean_rew = float(np.mean(ep_rewards)) if ep_rewards else 0.0
             fps = (step - start_step) / max(time.perf_counter() - t0, 1e-6)
             print(
                 f"step={step:7d} | stage={env.stage} | fps={fps:6.1f} | "
                 f"ep_rew={mean_rew:7.2f} | arm_succ={succ_rate*100:5.1f}% (L={l_rate*100:4.0f}% R={r_rate*100:4.0f}%) | "
-                f"pg={stats['pg_loss']:+.4f} vf={stats['vf_loss']:.3f} ent={stats['entropy']:.2f}",
+                f"pg={stats['pg_loss']:+.4f} vf={stats['vf_loss']:.3f} ent={stats['entropy']:.2f} kl={stats['kl_anchor']:.4f}",
                 flush=True,
             )
             with open(save_dir / "metrics.jsonl", "a", encoding="utf-8") as mf:
@@ -166,6 +185,7 @@ def main() -> None:
                             "pg_loss": round(stats["pg_loss"], 5),
                             "vf_loss": round(stats["vf_loss"], 4),
                             "entropy": round(stats["entropy"], 4),
+                            "kl_anchor": round(stats["kl_anchor"], 5),
                         }
                     )
                     + "\n"
@@ -183,8 +203,8 @@ def main() -> None:
             latest_name = f"{prefix}latest_model.pt" if args.phase == "full" else f"{prefix}{args.phase}_model.pt"
             best_name = f"{prefix}best_model.pt" if args.phase == "full" else f"{prefix}best_{args.phase}_model.pt"
             agent.save(save_dir / latest_name, stage=env.stage, total_steps=step)
-            if len(left_successes) >= 10 and succ_rate >= best_success:
-                best_success = succ_rate
+            if len(left_successes) >= 10 and sel_succ >= best_success:
+                best_success = sel_succ
                 agent.save(save_dir / best_name, stage=env.stage, total_steps=step)
 
 

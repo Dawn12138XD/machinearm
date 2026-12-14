@@ -163,6 +163,9 @@ class SharedPPOAgent:
         clip_coef: float = 0.2,
         vf_coef: float = 0.5,
         ent_coef: float = 0.0005,
+        kl_anchor_coef: float = 0.0,
+        min_logstd: float | None = -2.2,
+        train_sides: Tuple[str, ...] = ("left", "right"),
         max_grad_norm: float = 0.5,
         update_epochs: int = 8,
         batch_size: int = 128,
@@ -177,6 +180,9 @@ class SharedPPOAgent:
         self.clip_coef = clip_coef
         self.vf_coef = vf_coef
         self.ent_coef = ent_coef
+        self.kl_anchor_coef = float(kl_anchor_coef)
+        self.min_logstd = min_logstd
+        self.train_sides: Tuple[str, ...] = tuple(s for s in ("left", "right") if s in train_sides)
         self.max_grad_norm = max_grad_norm
         self.update_epochs = update_epochs
         self.batch_size = batch_size
@@ -185,6 +191,7 @@ class SharedPPOAgent:
             "left": ActorCritic(obs_dim, action_dim).to(self.device),
             "right": ActorCritic(obs_dim, action_dim).to(self.device),
         }
+        self.anchor_networks: Dict[str, ActorCritic] = {}
         self.optimizers: Dict[str, optim.Adam] = {
             side: optim.Adam(net.parameters(), lr=lr, eps=1e-5) for side, net in self.networks.items()
         }
@@ -220,6 +227,17 @@ class SharedPPOAgent:
             _layer_init(net.critic[-1], std=1.0, bias_const=0.0)
             self.optimizers[side].state.clear()
 
+    def snapshot_anchor(self) -> None:
+        """保存当前策略快照作为 KL Anchor 参考分布（冻结梯度，防止微调策略漂移）。"""
+        self.anchor_networks = {}
+        for side, net in self.networks.items():
+            anchor = ActorCritic(self.obs_dim, self.action_dim).to(self.device)
+            anchor.load_state_dict(net.state_dict())
+            anchor.eval()
+            for p in anchor.parameters():
+                p.requires_grad_(False)
+            self.anchor_networks[side] = anchor
+
     def update(
         self,
         next_obs: Dict[str, np.ndarray],
@@ -239,10 +257,13 @@ class SharedPPOAgent:
             next_obs_t, next_done_t, self.networks, gamma=self.gamma, gae_lambda=self.gae_lambda
         )
 
-        pg_losses, vf_losses, ent_losses = [], [], []
+        pg_losses, vf_losses, ent_losses, kl_losses = [], [], [], []
         for arm_idx, side in enumerate(("left", "right")):
+            if side not in self.train_sides:
+                continue
             net = self.networks[side]
             opt = self.optimizers[side]
+            anchor_net = self.anchor_networks.get(side) if self.kl_anchor_coef > 0.0 else None
 
             b_obs = self.buffer.obs[:, arm_idx]
             b_actions = self.buffer.actions[:, arm_idx]
@@ -281,6 +302,22 @@ class SharedPPOAgent:
                     vf_loss = 0.5 * torch.max(v_loss_unclipped, v_loss_clipped).mean()
 
                     ent_loss = entropy.mean()
+                    kl_loss = torch.zeros((), dtype=torch.float32, device=self.device)
+                    if not freeze_actor and anchor_net is not None:
+                        cur_mean = net.actor(b_obs[mb_inds])
+                        cur_logstd = net.actor_logstd.expand_as(cur_mean)
+                        cur_var = torch.exp(2.0 * cur_logstd)
+                        with torch.no_grad():
+                            anc_mean = anchor_net.actor(b_obs[mb_inds])
+                            anc_logstd = anchor_net.actor_logstd.expand_as(anc_mean)
+                            anc_var = torch.exp(2.0 * anc_logstd)
+                        kl_per_dim = (
+                            (cur_logstd - anc_logstd)
+                            + (anc_var + (anc_mean - cur_mean) ** 2) / (2.0 * cur_var + 1e-8)
+                            - 0.5
+                        )
+                        kl_loss = kl_per_dim.sum(dim=-1).mean()
+
                     if freeze_actor:
                         loss = self.vf_coef * vf_loss
                         opt.zero_grad()
@@ -288,21 +325,31 @@ class SharedPPOAgent:
                         nn.utils.clip_grad_norm_(net.critic.parameters(), self.max_grad_norm)
                         opt.step()
                     else:
-                        loss = pg_loss - self.ent_coef * ent_loss + self.vf_coef * vf_loss
+                        loss = (
+                            pg_loss
+                            - self.ent_coef * ent_loss
+                            + self.vf_coef * vf_loss
+                            + self.kl_anchor_coef * kl_loss
+                        )
                         opt.zero_grad()
                         loss.backward()
                         nn.utils.clip_grad_norm_(net.parameters(), self.max_grad_norm)
                         opt.step()
+                        if self.min_logstd is not None:
+                            with torch.no_grad():
+                                net.actor_logstd.data.clamp_(min=float(self.min_logstd))
 
                     pg_losses.append(float(pg_loss.item()))
                     vf_losses.append(float(vf_loss.item()))
                     ent_losses.append(float(ent_loss.item()))
+                    kl_losses.append(float(kl_loss.item()))
 
         self.buffer.reset()
         return {
-            "pg_loss": float(np.mean(pg_losses)),
-            "vf_loss": float(np.mean(vf_losses)),
-            "entropy": float(np.mean(ent_losses)),
+            "pg_loss": float(np.mean(pg_losses)) if pg_losses else 0.0,
+            "vf_loss": float(np.mean(vf_losses)) if vf_losses else 0.0,
+            "entropy": float(np.mean(ent_losses)) if ent_losses else 0.0,
+            "kl_anchor": float(np.mean(kl_losses)) if kl_losses else 0.0,
         }
 
     def save(self, path: str | Path, *, stage: int = 0, total_steps: int = 0) -> None:

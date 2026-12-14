@@ -169,3 +169,107 @@
   - **当前保留可用资产**：
     - 原主力全桌面资产完好保留：[`handoff_merged_best.pt`](checkpoints/handoff_merged_best.pt)；
     - 新版 `Stage 0` 右臂新高资产：[`checkpoints_v2/pbrs_clean_grasp_model.pt`](checkpoints_v2/pbrs_clean_grasp_model.pt)。
+
+
+---
+
+## 迭代 10：右→左任务空间 $C_2$ 镜像蒸馏与左臂自模仿（SIL）对照实验（`2026-12-11 21:40`）
+
+- **因为什么**：
+  - 迭代 9 后右臂已达 `Stage 0: 85% / Stage 2: 70%`，而左臂在新大桌面下仅 `30%~55%`，亟需验证能否通过 $C_2$ 镜像蒸馏或自模仿（SIL）快速拉齐左臂。
+- **提出了什么**：
+  - 方案 A（任务空间 $C_2$ 镜像蒸馏）：将右臂成功轨迹的末端相对位移通过世界系 $Y=0$ 反射为左臂目标，经左臂真实雅可比 + Box-QP 反解为左臂示范并监督蒸馏；
+  - 方案 B（左臂自模仿筛选强化 SIL）：针对“左右手同为单侧固定指+活动指夹爪”导致的镜像失配，改用左臂自身开启探索噪声采集 `left_success=True` 的黄金轨迹，带参数锚定正则（`0.05 * MSE(theta, theta_0)`）温和监督更新左臂并合并最强右臂。
+- **改变了什么（算法与实现）**：
+  - 新增 [`distill_right_to_left.py`](distill_right_to_left.py)，先后实测方案 A（导出 `checkpoints_v2/sym_distilled_grasp.pt`）与方案 B（导出 `checkpoints_v2/sil_merged_best.pt`）。
+- **让什么部分得以提升与“验尸”复盘**：
+  - **方案 A 结果**：`200` 局仅采集到 `15` 条左臂镜像成功轨迹（`624` 步），评估 `Stage 2` 左臂跌至 **`0.0%`**。**核心物理根因实锤**：`arm4_final_gripper` 为单侧活动指非对称结构，左右臂安装同一款手爪导致 $Y=0$ 镜像会反转固定指/活动指相对方块的推挤方向；
+  - **方案 B 结果**：`200` 局成功采集 `114` 条纯正左臂黄金轨迹（`6,064` 步），`bc_mse` 降至 `0.05442`。全阶段确定性评估：`Stage 0: 30.0%/85.0%/20.0%`、`Stage 1: 35.0%/70.0%/25.0%`、`Stage 2: 30.0%/65.0%/20.0%`；同种子 `seed=42` `Stage 2` 验尸：`left=9/20 (drop=0, pinch_no_lift=3, hover=6, avg_max_lift=0.058m)`、`right=12/20 (drop=0, avg_max_lift=0.175m)`。
+  - **客观复盘**：探索噪声轨迹的 MSE 行为克隆会平滑掉左臂原本学到的精确均值动作（`left` 确定性由 `11/20` 退回 `9/20`），反不如纯 RL（`checkpoints_v2/pbrs_clean_grasp_model.pt`）或原主力 [`handoff_merged_best.pt`](checkpoints/handoff_merged_best.pt)。
+  - **当前保留最优可用资产**：
+    - 新大 `Stage 2` 综合最强：[`checkpoints/handoff_merged_best.pt`](checkpoints/handoff_merged_best.pt)（`Stage 2: L=40.0%, R=70.0%, Both=35.0%`）；
+    - 同种子 `Stage 2` 左臂最强 & `Stage 0` 右臂最强：[`checkpoints_v2/pbrs_clean_grasp_model.pt`](checkpoints_v2/pbrs_clean_grasp_model.pt)（`Stage 0: R=85.0%, Both=35.0%`；`seed=42` `Stage 2: L=55.0%, R=60.0%`）。
+
+
+---
+
+## 迭代 11：平滑高度包络与 `10cm` 连续 Box-QP 接管消除 Reach 顿挫（`2026-12-14 16:10`）
+
+- **因为什么**：
+  - 左臂方块靠内侧（`y` 较小时）出现“加速 -> 慢下来 -> 突然加速”顿挫现象；根因在于高空航点 (`+0.085m`) 与预抓取位 (`+0.032m`) 在 `xy_dist = 0.065m` 处存在 `5.3cm` 硬阶跃跳变，且阶段 A/B 在 `0.045m` 发生速度增益不连续。
+- **提出了什么**：
+  - 将高空航点硬切换改为水平距离的**连续平滑高度包络** $z_{\text{hover}} = 0.055 \cdot \text{clip}((xy\_dist - 0.025)/0.075, 0, 1)$，并将 Box-QP 连续接管半径扩大至 `10cm`。
+- **改变了什么**：
+  - [`dual_arm_env.py` · `compute_ik_reach_action`](dual_arm_env.py)：移除 `xy_dist > 0.065` 硬跳变，改用连续高度包络并在 `dist <= 0.10m` 全程由 Box-QP 平滑收敛。
+- **让什么部分得以提升**：
+  - **Reach 基准（`Stage 0/1/新大 Stage 2` 各 20 回合）全部达成 `100%` 零失败**：
+    - `Stage 0`：`L=6.1 步 (0/20 失败) | R=7.8 步 (0/20 失败)`
+    - `Stage 1`：`L=13.8 步 (0/20 失败) | R=14.2 步 (0/20 失败)`
+    - `新大 Stage 2`：`L=41.7 步 (0/20 失败) | R=30.6 步 (0/20 失败)`（全部 60 局总耗时仅 `3.06s`）。
+
+
+---
+
+## 迭代 12：演示台起手抽搐修复与右臂下探推偏（不抬起）复盘（`2026-12-14 16:12`）
+
+- **问题 1（起手不去 Reach 反而往上抬着抽搐）**：
+  - **原因**：原卡死检测要求每步距离缩减 `>= 2mm`，在刚起手转手腕对齐 `yaw` 或绕弧线时误判卡死触发 `escape`；且脱困高度写为 `max(tip[2] + 0.08, ...)` 导致目标随 `tip[2]` 不断上窜，加上演示台 `interactive_demo.py` 重置/移动方块时未清空 `_ik_stall_steps / _ik_escape_steps`。
+  - **修复**：[`dual_arm_env.py`](dual_arm_env.py) 改为连续 `15` 步末端空间位移 `< 1.2mm` 才判定卡死，脱困高度锁死为 `obj[2] + 0.11`；[`interactive_demo.py`](interactive_demo.py) `_refresh_env_baselines_locked` 同步清空 IK 缓存与卡死计数。复现前 `45` 步 `esc=0` 零误触发。
+- **问题 2（刷新方块后右臂偶尔不抬起而是一直向下怼）**：
+  - **诊断复现**：对 `DemoController('handoff_merged_best.pt', stage=2)` 轨迹追踪发现，Reach 已正常在 `t=5` 步交接进入 `Grasp`（`pre_dist=0.019m, align=0.994`），但部分大角度/偏远样本在 `Grasp` 下探过程中指尖擦碰方块将其推偏约 `1.5cm`（如 `obj: 0.341 -> 0.356`），导致无法满足口袋闭合门控而一直下压尝试寻找接触。
+  - **客观现状**：`eval.py` 复测新大 `Stage 2` 下 `handoff_merged_best.pt` 右臂仍保持 **`80.0%`（8/10）** 成功率，该现象属于当前 `Grasp` RL 策略自身约 `20%` 的失败样本模式，正通过后台运行中的 `checkpoints_v3`（`2.60M -> 3.00M`）进一步微调收敛改善。
+
+---
+
+### Iteration 13 — `checkpoints_v3`（`2.60M -> 3.00M`）PBRS 混合阶段微调与左右择优合并（2026-12-14 16:38）
+
+1. **因为什么（核心病灶）**：
+   - `Iteration 11` 扩大 `Stage 2` 工作空间至全桌面后，旧有 `handoff_merged_best.pt` 在新大 `Stage 2` 上右臂虽达 `80%`，但左臂仅 `30%~40%`；而 `v2` (`pbrs_clean_grasp_model.pt`) 左臂提升至 `55%`（`seed=42`）但全 Stage 2 下仅 `30%~35%`，双臂同时成功率最高仅 `30%~35%`。
+2. **提出了什么**：
+   - 以左右各自历史最强权重合并出 `checkpoints_v2/best_merged_start.pt` 为起点，开启 `--ik-handoff --progress-reward --critic-warmup-steps 15000 --mix-stages --lr 3e-5`，在扩大后的全桌面（混合 Stage 0/1/2）上执行 `2.60M -> 3.00M` 步 PBRS（基于过程打分 $S(s)$）微调（保存至 `checkpoints_v3/`），并在结束后对左右臂独立择优合并。
+3. **改变了什么**：
+   - 在 `dual_arm_env.py` 与 `train.py` 中全程启用 `--progress-reward` 严格 PBRS 差分塑形（`r_pbrs = 35.0 * (0.99 * S(s') - S(s))`），配合 `15,000` 步 Critic 预热保护策略均值不被价值尺度切换冲击，并在 `3.00M` 步后通过确定性评估与失败“验尸”剥离左右臂表现，将 `checkpoints_v3/pbrs_clean_grasp_model.pt` 的左臂与 `checkpoints/handoff_merged_best.pt` 的右臂合并为 `v3_merged_best.pt`（同步拷贝至 `checkpoints/v3_merged_best.pt` 并设为 `interactive_demo.py` 默认权重）。
+4. **让什么部分得以提升（三阶段评估与“验尸”复盘）**：
+   - **`v3_final`（`checkpoints_v3/pbrs_clean_grasp_model.pt`）实测**：
+     - `eval.py --reach-mode ik`（20 eps）：Stage 0 `L=80.0%, R=80.0%, Both=65.0%`；Stage 1 `L=80.0%, R=65.0%, Both=50.0%`；Stage 2 `L=80.0%, R=50.0%, Both=40.0%`。
+     - `seed=42` Stage 2 失败“验尸”（20 eps）：左臂 `15/20 (75%)`（`ik_fail=0, drop=0, pinch_no_lift=2, hover=3, avg_max_lift=0.191m`）——左臂彻底攻克；右臂 `6/20 (30%)`（`ik_fail=0, drop=1, pinch_no_lift=2, hover=11, avg_max_lift=0.080m`）——右臂在后半程以小学习率微调时反而因策略漂移退化到 `hover`。
+   - **择优合并 `v3_merged_best.pt` 实测（当前最高可用资产）**：
+     - `eval.py --reach-mode ik`（20 eps）：
+       - **Stage 0**：左臂 **`80.0%`**，右臂 **`85.0%`**，双臂同时成功 **`70.0%`**；
+       - **Stage 1**：左臂 **`80.0%`**，右臂 **`80.0%`**，双臂同时成功 **`65.0%`**；
+       - **Stage 2（扩大后全桌面）**：左臂 **`80.0%`**，右臂 **`80.0%`**，双臂同时成功 **`60.0%`**。
+   - **全阶段评估对照表（`eval.py --reach-mode ik`, 20 eps/阶段）**：
+
+     | 模型版本 | 训练阶段/步数 | Stage 0 (L / R / Both) | Stage 1 (L / R / Both) | Stage 2 全桌面 (L / R / Both) |
+     | --- | --- | --- | --- | --- |
+     | `v3_best` (`checkpoints_v3/pbrs_clean_best_grasp_model.pt`) | 过程中最佳保存点（< 3.00M） | `20.0% / 80.0% / 15.0%` | `20.0% / 65.0% / 20.0%` | `30.0% / 60.0% / 30.0%` |
+     | `v3_final` (`checkpoints_v3/pbrs_clean_grasp_model.pt`) | 第 3 轮完成（3,000,000 步） | `80.0% / 80.0% / 65.0%` | `80.0% / 65.0% / 50.0%` | `80.0% / 50.0% / 40.0%` |
+     | **`v3_merged_best.pt`（当前最优合并）** | **左 `v3_final` + 右 `handoff_merged_best`** | **`80.0% / 85.0% / 70.0%`** | **`80.0% / 80.0% / 65.0%`** | **`80.0% / 80.0% / 60.0%`** |
+
+   - **保留的最优资产**：`dual_arm_grasp_rl/checkpoints_v3/v3_merged_best.pt`（与 `dual_arm_grasp_rl/checkpoints/v3_merged_best.pt`），左臂三阶段稳定 `80%`，右臂 `80%~85%`，双臂全桌面端到端同时成功由 `30%` 翻倍提升至 **`60%`**。
+   - **演示视频**：[演示视频：iter13_v3_merged_best_stage2.mp4](videos/iter13_v3_merged_best_stage2.mp4)（Stage 2 连续 4 回合，`seed=42`，`3/4` 回合双臂同时成功抓起）。
+
+---
+
+### Iteration 14 — 防策略漂移机制升级（KL Anchor + 单臂冻结 + 防熵坍塌）与右臂精修启动（2026-12-14 16:50）
+
+1. **因为什么（核心病灶）**：
+   - `Iteration 13` 中 `v3_final` 右臂在后半程续训中发生策略漂移，Stage 2 从 `80%` 退化到 `50%`（`seed=42` 验尸 `6/20`，`hover=11`）。根因有三：① 训练末尾策略熵 `ent` 从 `0.54` 坍塌至 `0.01~0.03`，动作方差过小导致边缘样本负梯度直接把确定性均值推入“悬停保底”；② 缺乏相对于初始强策略的 KL 锚定约束；③ 双臂对称更新，无法在左臂已达 `80%` 时锁死左臂仅精修右臂。
+2. **提出了什么（结合前沿防漂移方案）**：
+   - 借鉴 2024–2025 机器人策略微调前沿（DPPO/FDPP 的参考策略 KL 约束与双臂非对称冻结策略），为 `SharedPPOAgent` 引入 **KL Anchor 锚定损失 + 单臂冻结更新（`--train-sides`）+ 熵正则/最小对数标准差下限保护（`--ent-coef` / `--min-logstd`）**。
+3. **改变了什么（代码实现）**：
+   - [`ppo_shared.py`](ppo_shared.py) `SharedPPOAgent`：新增 `snapshot_anchor()` 保存冻结参考策略 $\pi_{\text{anchor}}$；`update()` 仅更新 `train_sides` 指定的机械臂，在非 warmup 阶段增加解析高斯 KL 惩罚 $\beta_{\text{kl}} \cdot D_{\mathrm{KL}}(\pi_{\text{anchor}}(\cdot|s) \parallel \pi_\theta(\cdot|s))$，并在每次 `opt.step()` 后将 `actor_logstd` 截断在 `>= min_logstd`。
+   - [`train.py`](train.py) `parse_args` / `main`：新增 `--train-sides`、`--kl-anchor-coef`、`--ent-coef`、`--min-logstd` 参数；在 `--resume` 加载后调用 `snapshot_anchor()`，且单臂训练时按选中臂成功率保存 `best_grasp_model.pt`。
+4. **让什么部分得以提升（三阶段评估、验尸对比与标准对照表）**：
+   - **做得好的部分**：右臂成功摆脱了后半程漂移退化（`ent` 稳定维持在 `0.42 -> 1.13`，`kl_anchor` 稳定在 `~0.70`），`eval.py` 三阶段确定性评估中右臂全部冲上 **`90.0%`**，Stage 2 全桌面双臂同时成功率由 `60.0%` 刷新至 **`70.0%`**（Stage 0 达 **`75.0%`**）；`seed=42` Stage 2 验尸显示右臂 `hover` 从 `v3_final` 的 `11` 次暴降至 `4` 次（`13/20, 65%`），`avg_max_lift=0.133m`；同时左臂因单臂冻结严格零退化。
+   - **做得坏的部分 / 残余瓶颈**：左臂固定在 `80.0%`（尚有 `3` 次 `hover` 与 `2` 次 `pinch_no_lift`），右臂 `seed=42` 仍有 `2` 次 `drop` 与 `4` 次 `hover`（多为大角度边缘样本指尖推偏）。
+   - **全阶段评估对照表（`eval.py --reach-mode ik`, 20 eps/阶段）**：
+
+     | 模型版本 | 训练阶段/步数 | Stage 0 (L / R / Both) | Stage 1 (L / R / Both) | Stage 2 全桌面 (L / R / Both) |
+     | --- | --- | --- | --- | --- |
+     | `v3_merged_best.pt`（上轮基线） | 第 3 轮左臂 + 原最优右臂 | `80.0% / 85.0% / 70.0%` | `80.0% / 80.0% / 65.0%` | `80.0% / 80.0% / 60.0%` |
+     | `v4_best` (`checkpoints_v4/pbrs_clean_best_grasp_model.pt`) | 第 4 轮过程中最佳（右单修） | `80.0% / 90.0% / 75.0%` | `80.0% / 80.0% / 65.0%` | `80.0% / 80.0% / 60.0%` |
+     | **`v4_final` / `v4_best_all.pt`（当前最高）** | **第 4 轮完成（3,300,000 步）** | **`80.0% / 90.0% / 75.0%`** | **`80.0% / 90.0% / 70.0%`** | **`80.0% / 90.0% / 70.0%`** |
+
+   - **保留的最优资产**：`dual_arm_grasp_rl/checkpoints_v4/pbrs_clean_grasp_model.pt`（已同步至 `dual_arm_grasp_rl/checkpoints/v4_best_all.pt` 并设为 `interactive_demo.py` 默认权重）。
+   - **演示视频**：[演示视频：iter14_v4_kl_anchor_stage2.mp4](videos/iter14_v4_kl_anchor_stage2.mp4)（Stage 2 连续 4 回合，`seed=42`，右臂 `3/4` 成功且最高抬升 `0.492m`）。

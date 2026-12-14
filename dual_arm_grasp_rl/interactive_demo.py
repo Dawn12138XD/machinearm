@@ -55,6 +55,8 @@ SAFE_Z_RANGE = (0.33, 0.52)
 def _list_available_checkpoints() -> list[str]:
     """扫描 checkpoints 目录下的可用 Grasp 策略权重文件名。"""
     preferred = [
+        "v4_best_all.pt",
+        "v3_merged_best.pt",
         "handoff_merged_best.pt",
         "pbrs_merged_best.pt",
         "handoff_best_grasp_model.pt",
@@ -252,6 +254,11 @@ class DemoController:
                 lift_h=lift_h,
             )
 
+        self.env._ik_goal_cache.clear()
+        for side in SIDES:
+            self.env._ik_last_tip[side] = None
+            self.env._ik_stall_steps[side] = 0
+            self.env._ik_escape_steps[side] = 0
         self.in_grasp = {"left": False, "right": False}
         self.side_phases = {"left": "reach", "right": "reach"}
         self.obs = {side: self.env._get_side_obs(side) for side in SIDES}
@@ -1010,7 +1017,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="双臂抓取交互式 Web 演示台")
     parser.add_argument("--port", type=int, default=8765, help="本地 HTTP 服务起始端口")
     parser.add_argument("--stage", type=int, default=1, choices=[0, 1, 2], help="初始课程阶段范围")
-    parser.add_argument("--checkpoint", type=str, default="handoff_merged_best.pt", help="默认加载的 Grasp 权重文件名")
+    parser.add_argument("--checkpoint", type=str, default="v4_best_all.pt", help="默认加载的 Grasp 权重文件名")
     parser.add_argument("--no-browser", action="store_true", help="启动时不自动打开浏览器")
     return parser.parse_args()
 

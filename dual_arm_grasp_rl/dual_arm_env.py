@@ -198,7 +198,7 @@ class DualArmGraspEnv:
         self._ik_data = mj.MjData(self.model)
         mj.mj_forward(self.model, self._ik_data)
         self._ik_goal_cache: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
-        self._ik_last_dist: Dict[str, float] = {"left": float("inf"), "right": float("inf")}
+        self._ik_last_tip: Dict[str, np.ndarray | None] = {"left": None, "right": None}
         self._ik_stall_steps: Dict[str, int] = {"left": 0, "right": 0}
         self._ik_escape_steps: Dict[str, int] = {"left": 0, "right": 0}
 
@@ -215,7 +215,7 @@ class DualArmGraspEnv:
         self.step_count = 0
         self._ik_goal_cache.clear()
         for side in SIDES:
-            self._ik_last_dist[side] = float("inf")
+            self._ik_last_tip[side] = None
             self._ik_stall_steps[side] = 0
             self._ik_escape_steps[side] = 0
         cfg = CURRICULUM_STAGES[self.stage]
@@ -717,46 +717,50 @@ class DualArmGraspEnv:
         obj = self.data.xpos[self._obj_body_id[side]]
 
         xy_dist = float(np.hypot(obj[0] - tip[0], obj[1] - tip[1]))
-        if xy_dist > 0.065 and tip[2] < obj[2] + 0.055:
-            target_pos = obj + np.array([0.0, 0.0, 0.085], dtype=np.float64)
-        else:
-            target_pos = obj + np.array([0.0, 0.0, PREGRASP_Z_OFFSET], dtype=np.float64)
+        # 连续平滑高度包络：远距离保持高空避障，靠近过程平滑下沉，消除阶跃切换引起的急停急加速顿挫
+        z_hover = 0.055 * float(np.clip((xy_dist - 0.025) / 0.075, 0.0, 1.0))
+        target_pos = obj + np.array([0.0, 0.0, PREGRASP_Z_OFFSET + z_hover], dtype=np.float64)
 
         des_x, des_y = self._get_target_axes(side)
-        goal_sig = np.concatenate([target_pos, des_x, des_y])
-        cached = self._ik_goal_cache.get(side)
-        if cached is None or float(np.linalg.norm(goal_sig[:3] - cached[0][:3])) > 0.005 or float(np.linalg.norm(goal_sig[6:] - cached[0][6:])) > 0.15:
-            q_star = self._solve_global_ik(side, target_pos, des_x, des_y, q)
-            self._ik_goal_cache[side] = (goal_sig.copy(), q_star)
-        else:
-            q_star = cached[1]
-
         dist_to_target = float(np.linalg.norm(target_pos - tip))
-        if dist_to_target < self._ik_last_dist[side] - 0.002:
+        prev_tip = self._ik_last_tip[side]
+        if prev_tip is None or float(np.linalg.norm(tip - prev_tip)) >= 0.0012:
             self._ik_stall_steps[side] = 0
         else:
             self._ik_stall_steps[side] += 1
-        self._ik_last_dist[side] = dist_to_target
+        self._ik_last_tip[side] = tip.copy()
 
         if self._ik_escape_steps[side] > 0:
             self._ik_escape_steps[side] -= 1
             if self._ik_escape_steps[side] == 0:
                 self._ik_goal_cache.pop(side, None)
                 self._ik_stall_steps[side] = 0
-        elif dist_to_target > 0.060 and self._ik_stall_steps[side] >= 12:
-            # 仅在远距离阶段 A 检测物理卡死/顶桌面：触发 8 步垂直抬臂 + 笛卡尔避障脱困
+        elif dist_to_target > 0.060 and self._ik_stall_steps[side] >= 15:
+            # 仅当末端连续 15 步几乎完全不动（<1.2mm/步）时判定物理卡死，触发固定安全高度脱困
             self._ik_escape_steps[side] = 8
             self._ik_stall_steps[side] = 0
 
-        q_diff = q_star - q
-        if self._ik_escape_steps[side] == 0 and dist_to_target > 0.045 and float(np.max(np.abs(q_diff))) > 0.04:
+        if self._ik_escape_steps[side] == 0 and dist_to_target > 0.10:
+            # 仅超大跨度 (> 10cm) 时先沿全局最优 q* 直达；进入 10cm 内全程由平滑连续 Box-QP 接管消除顿挫
+            goal_sig = np.concatenate([target_pos, des_x, des_y])
+            cached = self._ik_goal_cache.get(side)
+            if cached is None or float(np.linalg.norm(goal_sig[:3] - cached[0][:3])) > 0.020 or float(np.linalg.norm(goal_sig[6:] - cached[0][6:])) > 0.25:
+                q_star = self._solve_global_ik(side, target_pos, des_x, des_y, q)
+                self._ik_goal_cache[side] = (goal_sig.copy(), q_star)
+            else:
+                q_star = cached[1]
+            q_diff = q_star - q
+        else:
+            q_diff = np.zeros(7, dtype=np.float64)
+
+        if self._ik_escape_steps[side] == 0 and dist_to_target > 0.10 and float(np.max(np.abs(q_diff))) > 0.05:
             # 阶段 A：关节空间全速直达 q*
             dq = q_diff
         else:
             # 阶段 B：带硬关节限位与排斥梯度的有界 QP-IK 闭环精修 / 脱困
             j7_xmat = self.data.xmat[self._j7_body_id[side]].reshape(3, 3)
             if self._ik_escape_steps[side] > 0:
-                escape_target = np.array([tip[0] + 0.35 * (obj[0] - tip[0]), tip[1] + 0.35 * (obj[1] - tip[1]), max(tip[2] + 0.08, obj[2] + 0.11)], dtype=np.float64)
+                escape_target = np.array([tip[0] + 0.35 * (obj[0] - tip[0]), tip[1] + 0.35 * (obj[1] - tip[1]), obj[2] + 0.11], dtype=np.float64)
                 pos_err = escape_target - tip
             else:
                 pos_err = target_pos - tip
